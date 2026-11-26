@@ -72,7 +72,8 @@ node apps/server/dist/interfaces/cli/bin.js search --query revenue --source-id <
 
 - [架构与不变量](docs/ARCHITECTURE.md)：模块边界、测试 seam、质量门禁
 - [领域术语表](docs/GLOSSARY.md)：信源、分块、上下文头等术语与代码标识
-- [ADR](docs/adr/)：TypeScript + Python 分工、ParadeDB、Evidence IR、三模式检索四条决策
+- [ADR](docs/adr/)：TypeScript + Python 分工、ParadeDB、Evidence IR、三模式检索、Agent-First CLI 与 SQLite Lite 六条决策
+- [Phase 2 候选路线图](docs/specs/phase2-roadmap.md)：评测、CLI 契约、解析插件与 Lite 模式的建议优先级
 
 ## 许可证
 
