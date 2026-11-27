@@ -1,0 +1,584 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  AgentError,
+  type AskRequest,
+  type AskResponse,
+} from "../src/agent/index.js";
+import { IngestionError } from "../src/ingestion/index.js";
+import type { IngestionJobView, SourceView } from "../src/ingestion/index.js";
+import {
+  type InterfaceDependencies,
+  createCli,
+} from "../src/interfaces/index.js";
+import {
+  RetrievalError,
+  type RetrievalErrorCode,
+  type RetrievalMode,
+  type SearchHit,
+  type SearchRequest,
+} from "../src/retrieval/index.js";
+
+const SOURCE_ID = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const DOCUMENT_ID = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+const CHUNK_ID = "2c1b3d4e-1234-4abc-9def-0123456789ab";
+const JOB_ID = "3d2c1b0a-9876-4fed-8cba-0123456789cd";
+
+const sourceFixture: SourceView = {
+  sourceId: SOURCE_ID,
+  name: "handbook",
+  tenantId: "default",
+  aclTags: ["finance"],
+  extractHyperedge: true,
+  createdAt: "2025-01-01T00:00:00.000Z",
+};
+
+const hitFixture: SearchHit = {
+  chunkId: CHUNK_ID,
+  documentId: DOCUMENT_ID,
+  sourceId: SOURCE_ID,
+  content: "Quarterly revenue reached 42 million.",
+  score: 0.93,
+  anchor: { kind: "page", pageNumber: 3, sectionPath: ["Overview"] },
+};
+
+const askFixture: AskResponse = {
+  answer: "Quarterly revenue reached 42 million.",
+  citations: [
+    {
+      chunkId: CHUNK_ID,
+      sourceId: SOURCE_ID,
+      anchor: { kind: "page", pageNumber: 3, sectionPath: ["Overview"] },
+    },
+  ],
+  refused: false,
+};
+
+const jobFixture: IngestionJobView = {
+  jobId: JOB_ID,
+  documentId: DOCUMENT_ID,
+  sourceId: SOURCE_ID,
+  status: "READY",
+  errorCode: null,
+  errorMessage: null,
+};
+
+interface CliErrorBody {
+  code: string;
+  message: string;
+  retryable: boolean;
+  hint?: string;
+  retry_argv?: string[];
+}
+
+type InjectedOperation = "submitDocument" | "search" | "ask" | "deleteDocument";
+
+interface Calls {
+  deletes: string[];
+  searches: SearchRequest[];
+  asks: AskRequest[];
+}
+
+const calls: Calls = { deletes: [], searches: [], asks: [] };
+const injected: Partial<Record<InjectedOperation, unknown>> = {};
+
+const deps: InterfaceDependencies = {
+  ingestion: {
+    listSources: async () => [sourceFixture],
+    submitDocument: async () => {
+      throwInjected("submitDocument");
+      return jobFixture;
+    },
+    getJob: async () => jobFixture,
+    deleteDocument: async (documentId) => {
+      calls.deletes.push(documentId);
+      throwInjected("deleteDocument");
+    },
+  },
+  retrieval: {
+    search: async (request) => {
+      calls.searches.push(request);
+      throwInjected("search");
+      return [hitFixture];
+    },
+  },
+  agent: {
+    ask: async (request) => {
+      calls.asks.push(request);
+      throwInjected("ask");
+      return askFixture;
+    },
+  },
+};
+
+beforeEach(() => {
+  calls.deletes.length = 0;
+  calls.searches.length = 0;
+  calls.asks.length = 0;
+  for (const operation of Object.keys(injected) as InjectedOperation[]) {
+    delete injected[operation];
+  }
+});
+
+describe("CLI stream separation", () => {
+  it("writes the success envelope to stdout and keeps stderr empty", async () => {
+    const result = await runCli(["sources", "list"]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: [sourceFixture],
+    });
+    expect(result.stderr).toBe("");
+  });
+
+  it("keeps stderr empty for --format text successes", async () => {
+    const result = await runCli([
+      "search",
+      "--query",
+      "revenue",
+      "--source-id",
+      SOURCE_ID,
+      "--format",
+      "text",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(hitFixture.content);
+    expect(result.stderr).toBe("");
+  });
+
+  it("prints help on stdout and exits 0", async () => {
+    const result = await runCli(["--help"]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Usage: borges");
+    expect(result.stderr).toBe("");
+  });
+
+  it("treats the explicit help command as success", async () => {
+    const result = await runCli(["help", "sources"]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Usage: borges sources");
+    expect(result.stderr).toBe("");
+  });
+});
+
+describe("CLI usage errors", () => {
+  it("rejects missing required options on stderr with exit code 2", async () => {
+    const result = await runCli(["search", "--query", "revenue"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("invalid_argument");
+    expect(error.retryable).toBe(false);
+    expect(error.message).toContain("--source-id");
+    expect(error.hint).toBeTruthy();
+    expect(calls.searches).toEqual([]);
+  });
+
+  it("rejects invalid option values on stderr with exit code 2", async () => {
+    const result = await runCli([
+      "search",
+      "--query",
+      "revenue",
+      "--source-id",
+      SOURCE_ID,
+      "--mode",
+      "bogus",
+    ]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("invalid_argument");
+    expect(error.hint).toBeTruthy();
+    expect(calls.searches).toEqual([]);
+  });
+
+  it("rejects unknown commands on stderr with exit code 2", async () => {
+    const result = await runCli(["nope"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("unknown_command");
+    expect(error.retryable).toBe(false);
+    expect(error.hint).toBeTruthy();
+  });
+
+  it("rejects a bare invocation with a missing_command error", async () => {
+    const result = await runCli([]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("missing_command");
+    expect(error.message).toContain("sources");
+    expect(error.hint).toBeTruthy();
+  });
+
+  it("rejects help for an unknown command", async () => {
+    const result = await runCli(["help", "nope"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("unknown_command");
+    expect(error.message).toContain("nope");
+  });
+
+  it("rejects a command group without a subcommand", async () => {
+    const result = await runCli(["sources"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("missing_command");
+    expect(error.message).toContain("list");
+  });
+});
+
+describe("CLI domain error exit codes", () => {
+  const searchArgv = ["search", "--query", "revenue", "--source-id", SOURCE_ID];
+  const askArgv = ["ask", "--query", "revenue?", "--source-id", SOURCE_ID];
+  const ingestArgv = [
+    "ingest",
+    "--source-id",
+    SOURCE_ID,
+    "--file",
+    "/tmp/handbook.md",
+  ];
+
+  function retrievalFailure(
+    code: RetrievalErrorCode,
+    mode: RetrievalMode,
+  ): () => void {
+    return () => {
+      injected.search = new RetrievalError(code, mode, `${code} failed`);
+    };
+  }
+
+  const exitMatrix = [
+    {
+      code: "source_not_found",
+      exit: 4,
+      retryable: false,
+      argv: ingestArgv,
+      inject: () => {
+        injected.submitDocument = new IngestionError(
+          "source_not_found",
+          "source not found: missing",
+        );
+      },
+    },
+    {
+      code: "invalid_request",
+      exit: 5,
+      retryable: false,
+      argv: searchArgv,
+      inject: retrievalFailure("invalid_request", "hybrid"),
+    },
+    {
+      code: "rg_invalid_pattern",
+      exit: 5,
+      retryable: false,
+      argv: searchArgv,
+      inject: retrievalFailure("rg_invalid_pattern", "rg"),
+    },
+    {
+      code: "rg_sandbox_escape",
+      exit: 5,
+      retryable: false,
+      argv: searchArgv,
+      inject: retrievalFailure("rg_sandbox_escape", "rg"),
+    },
+    {
+      code: "embedding_failed",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("embedding_failed", "hybrid"),
+    },
+    {
+      code: "bm25_failed",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("bm25_failed", "hybrid"),
+    },
+    {
+      code: "dense_failed",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("dense_failed", "hybrid"),
+    },
+    {
+      code: "hyperedge_failed",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("hyperedge_failed", "hyperedge"),
+    },
+    {
+      code: "rerank_failed",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("rerank_failed", "hybrid"),
+    },
+    {
+      code: "rg_failed",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("rg_failed", "rg"),
+    },
+    {
+      code: "rg_unavailable",
+      exit: 7,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("rg_unavailable", "rg"),
+    },
+    {
+      code: "model_failed",
+      exit: 7,
+      retryable: true,
+      argv: askArgv,
+      inject: () => {
+        injected.ask = new AgentError("model_failed", "model failed");
+      },
+    },
+    {
+      code: "model_config_invalid",
+      exit: 1,
+      retryable: false,
+      argv: askArgv,
+      inject: () => {
+        injected.ask = new AgentError("model_config_invalid", "bad config");
+      },
+    },
+    {
+      code: "rg_timeout",
+      exit: 124,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("rg_timeout", "rg"),
+    },
+    {
+      code: "rerank_timeout",
+      exit: 124,
+      retryable: true,
+      argv: searchArgv,
+      inject: retrievalFailure("rerank_timeout", "hybrid"),
+    },
+    {
+      code: "internal_error",
+      exit: 1,
+      retryable: false,
+      argv: searchArgv,
+      inject: () => {
+        injected.search = new Error("boom");
+      },
+    },
+  ];
+
+  it.each(exitMatrix)(
+    "maps $code to exit $exit with retryable=$retryable",
+    async ({ code, exit, retryable, argv, inject }) => {
+      inject();
+
+      const result = await runCli(argv);
+
+      expect(result.code).toBe(exit);
+      expect(result.stdout).toBe("");
+      const error = errorBody(result.stderr);
+      expect(error.code).toBe(code);
+      expect(error.retryable).toBe(retryable);
+      expect(error.hint).toBeTruthy();
+      if (retryable) {
+        expect(error.retry_argv?.[0]).toBe("borges");
+      } else {
+        expect(error.retry_argv).toBeUndefined();
+      }
+    },
+  );
+
+  it("maps an upstream failure to exit code 7, retryable true and rebuilt retry_argv", async () => {
+    injected.search = new RetrievalError(
+      "rg_unavailable",
+      "rg",
+      "ripgrep is not installed",
+    );
+
+    const result = await runCli([
+      "search",
+      "--query",
+      "revenue",
+      "--source-id",
+      SOURCE_ID,
+      "--mode",
+      "rg",
+    ]);
+
+    expect(result.code).toBe(7);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("rg_unavailable");
+    expect(error.retryable).toBe(true);
+    expect(error.hint).toBeTruthy();
+    expect(error.retry_argv).toEqual([
+      "borges",
+      "search",
+      "--query",
+      "revenue",
+      "--source-id",
+      SOURCE_ID,
+      "--mode",
+      "rg",
+      "--top-k",
+      "10",
+    ]);
+  });
+
+  it("maps an upstream timeout to exit code 124 and rebuilds retry_argv from validated options", async () => {
+    injected.search = new RetrievalError(
+      "rerank_timeout",
+      "hybrid",
+      "rerank timed out",
+    );
+
+    const result = await runCli([
+      "search",
+      "--mode",
+      "hybrid",
+      "--top-k",
+      "3",
+      "--source-id",
+      SOURCE_ID,
+      "--query",
+      "revenue",
+    ]);
+
+    expect(result.code).toBe(124);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("rerank_timeout");
+    expect(error.retryable).toBe(true);
+    expect(error.retry_argv).toEqual([
+      "borges",
+      "search",
+      "--query",
+      "revenue",
+      "--source-id",
+      SOURCE_ID,
+      "--mode",
+      "hybrid",
+      "--top-k",
+      "3",
+    ]);
+  });
+
+  it("renders --format text failures as readable stderr lines", async () => {
+    injected.ask = new RetrievalError(
+      "rerank_timeout",
+      "hybrid",
+      "rerank timed out",
+    );
+
+    const result = await runCli([
+      "ask",
+      "--query",
+      "revenue?",
+      "--source-id",
+      SOURCE_ID,
+      "--format",
+      "text",
+    ]);
+
+    expect(result.code).toBe(124);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.startsWith("{")).toBe(false);
+    expect(result.stderr).toContain("rerank_timeout");
+    expect(result.stderr).toContain("hint:");
+    expect(result.stderr).toContain("retry:");
+  });
+});
+
+describe("CLI delete confirmation", () => {
+  it("refuses to delete without --yes and never calls the ingestion seam", async () => {
+    const result = await runCli(["delete", DOCUMENT_ID]);
+
+    expect(result.code).toBe(10);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("confirmation_required");
+    expect(error.retryable).toBe(false);
+    expect(error.hint).toContain("--yes");
+    expect(error.retry_argv).toEqual([
+      "borges",
+      "delete",
+      DOCUMENT_ID,
+      "--yes",
+    ]);
+    expect(calls.deletes).toEqual([]);
+  });
+
+  it("keeps confirmation_required readable with --format text", async () => {
+    const result = await runCli(["delete", DOCUMENT_ID, "--format", "text"]);
+
+    expect(result.code).toBe(10);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.startsWith("{")).toBe(false);
+    expect(result.stderr).toContain("confirmation_required");
+    expect(result.stderr).toContain("--yes");
+    expect(calls.deletes).toEqual([]);
+  });
+
+  it("deletes through the ingestion seam when --yes is passed", async () => {
+    const result = await runCli(["delete", DOCUMENT_ID, "--yes"]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: { documentId: DOCUMENT_ID, deleted: true },
+    });
+    expect(result.stderr).toBe("");
+    expect(calls.deletes).toEqual([DOCUMENT_ID]);
+  });
+});
+
+async function runCli(
+  argv: string[],
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const cli = createCli(deps, {
+    stdout: (text) => stdout.push(text),
+    stderr: (text) => stderr.push(text),
+  });
+  const code = await cli.run(argv);
+  return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+}
+
+function throwInjected(operation: InjectedOperation): void {
+  const error = injected[operation];
+  if (error !== undefined) {
+    throw error;
+  }
+}
+
+function errorBody(stderr: string): CliErrorBody {
+  const payload = JSON.parse(stderr) as {
+    ok?: boolean;
+    error?: CliErrorBody;
+  };
+  expect(payload.ok).toBe(false);
+  if (payload.error === undefined) {
+    throw new Error("CLI stderr has no error envelope");
+  }
+  return payload.error;
+}

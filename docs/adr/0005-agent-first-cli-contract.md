@@ -1,6 +1,6 @@
 # ADR-0005 Agent-First CLI 契约
 
-状态：Proposed
+状态：Accepted
 
 ## 决定
 
@@ -22,7 +22,7 @@
   | `130` | 被信号取消 | 用户中断 |
 
   `3` 认证失败与 `6` 限流暂留空位，鉴权与限流上线后再启用。
-- 破坏性命令（未来新增的 `delete` 等）在 JSON 或非 TTY 场景下未带 `-y/--yes` 时，不执行任何变更，直接以 `10` 返回 `confirmation_required`。
+- 破坏性命令（如 `delete`）在 JSON 或非 TTY 场景下未带 `-y/--yes` 时，不执行任何变更，直接以 `10` 返回 `confirmation_required`。
 - 错误体提供机器可读的 `retry_argv: string[]` 与人类可读的 `hint`。`retry_argv` 从已校验的参数重建，不拷贝原始 argv；破坏性命令的 `retry_argv` 只用于展示给人类确认，调用方不得自动执行。
 - 未来的流式命令（如 `borges ask --stream`）采用裸 NDJSON：每行一个自描述事件 `{ "type": "...", ... }`，不包外层信封，首行事件携带会话与查询标识。
 

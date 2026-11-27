@@ -404,14 +404,15 @@ describe("InterfaceSeam MCP", () => {
 
 describe("InterfaceSeam CLI", () => {
   it("prints the JSON envelope for sources list", async () => {
-    const { code, output } = await runCli(["sources", "list"]);
+    const { code, stdout, stderr } = await runCli(["sources", "list"]);
 
     expect(code).toBe(0);
-    expect(JSON.parse(output)).toEqual({ ok: true, data: [sourceFixture] });
+    expect(JSON.parse(stdout)).toEqual({ ok: true, data: [sourceFixture] });
+    expect(stderr).toBe("");
   });
 
   it("prints the JSON envelope for ingest", async () => {
-    const { code, output } = await runCli([
+    const { code, stdout, stderr } = await runCli([
       "ingest",
       "--source-id",
       SOURCE_ID,
@@ -422,7 +423,8 @@ describe("InterfaceSeam CLI", () => {
     ]);
 
     expect(code).toBe(0);
-    expect(JSON.parse(output)).toEqual({ ok: true, data: jobFixture });
+    expect(JSON.parse(stdout)).toEqual({ ok: true, data: jobFixture });
+    expect(stderr).toBe("");
     expect(calls.documents).toEqual([
       {
         sourceId: SOURCE_ID,
@@ -433,7 +435,7 @@ describe("InterfaceSeam CLI", () => {
   });
 
   it("prints human-readable text with --format text", async () => {
-    const { code, output } = await runCli([
+    const { code, stdout, stderr } = await runCli([
       "search",
       "--query",
       "revenue",
@@ -444,13 +446,14 @@ describe("InterfaceSeam CLI", () => {
     ]);
 
     expect(code).toBe(0);
-    expect(output).toContain(hitFixture.content);
-    expect(output).toContain("page 3");
-    expect(output.trimStart().startsWith("{")).toBe(false);
+    expect(stdout).toContain(hitFixture.content);
+    expect(stdout).toContain("page 3");
+    expect(stdout.trimStart().startsWith("{")).toBe(false);
+    expect(stderr).toBe("");
   });
 
-  it("rejects an out-of-range --top-k with invalid_request before calling retrieval", async () => {
-    const { code, output } = await runCli([
+  it("rejects an out-of-range --top-k with exit code 2 before calling retrieval", async () => {
+    const { code, stdout, stderr } = await runCli([
       "search",
       "--query",
       "revenue",
@@ -460,37 +463,47 @@ describe("InterfaceSeam CLI", () => {
       "100000",
     ]);
 
-    expect(code).not.toBe(0);
-    const envelope = JSON.parse(output) as {
+    expect(code).toBe(2);
+    expect(stdout).toBe("");
+    const envelope = JSON.parse(stderr) as {
       ok?: boolean;
       error?: { code?: string; message?: string };
     };
     expect(envelope.ok).toBe(false);
-    expect(envelope.error?.code).toBe("invalid_request");
+    expect(envelope.error?.code).toBe("invalid_argument");
     expect(calls.searches).toEqual([]);
   });
 
-  it("returns a non-zero exit code and a JSON error envelope for invalid arguments", async () => {
-    const { code, output } = await runCli(["search", "--query", "revenue"]);
+  it("rejects missing required options on stderr with exit code 2", async () => {
+    const { code, stdout, stderr } = await runCli([
+      "search",
+      "--query",
+      "revenue",
+    ]);
 
-    expect(code).not.toBe(0);
-    const envelope = JSON.parse(output) as {
+    expect(code).toBe(2);
+    expect(stdout).toBe("");
+    const envelope = JSON.parse(stderr) as {
       ok?: boolean;
       error?: { code?: string; message?: string };
     };
     expect(envelope.ok).toBe(false);
-    expect(envelope.error?.code).toBe("invalid_request");
+    expect(envelope.error?.code).toBe("invalid_argument");
     expect(envelope.error?.message).toContain("--source-id");
   });
 });
 
 async function runCli(
   argv: string[],
-): Promise<{ code: number; output: string }> {
-  const chunks: string[] = [];
-  const cli = createCli(deps, { stdout: (chunk) => chunks.push(chunk) });
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const cli = createCli(deps, {
+    stdout: (chunk) => stdout.push(chunk),
+    stderr: (chunk) => stderr.push(chunk),
+  });
   const code = await cli.run(argv);
-  return { code, output: chunks.join("") };
+  return { code, stdout: stdout.join(""), stderr: stderr.join("") };
 }
 
 function errorOf(response: { json(): unknown }): {

@@ -4,9 +4,8 @@ import type {
   SourceFilter,
   SubmitDocumentInput,
 } from "../../ingestion/index.js";
-import type { RetrievalMode } from "../../retrieval/index.js";
+import type { RetrievalMode, SearchRequest } from "../../retrieval/index.js";
 import type { InterfaceDependencies } from "../dependencies.js";
-import { toInterfaceError } from "../errors.js";
 import {
   DEFAULT_TOP_K,
   MAX_TOP_K,
@@ -14,20 +13,39 @@ import {
   buildSearchRequest,
   isValidTopK,
 } from "../searchRequest.js";
-import { renderAsk, renderHits, renderJob, renderSources } from "./text.js";
+import {
+  CliConfirmationRequired,
+  type CliFailure,
+  EXIT_CODES,
+  failureFromError,
+  usageFailure,
+} from "./failures.js";
+import {
+  renderAsk,
+  renderDeletion,
+  renderError,
+  renderHits,
+  renderJob,
+  renderSources,
+} from "./text.js";
 
-const EXIT_DOMAIN_ERROR = 1;
-const EXIT_USAGE_ERROR = 2;
+const PROGRAM = "borges";
 const RETRIEVAL_MODES: readonly RetrievalMode[] = ["hybrid", "hyperedge", "rg"];
 
 export type OutputFormat = "json" | "text";
 
 export interface CliIO {
   stdout(text: string): void;
+  stderr(text: string): void;
 }
 
 export interface Cli {
   run(argv: string[]): Promise<number>;
+}
+
+interface RunContext {
+  format: OutputFormat;
+  retryArgv: string[] | null;
 }
 
 interface FormatOptions {
@@ -63,40 +81,30 @@ interface AskOptions extends FormatOptions {
   aclTag?: string[];
 }
 
+interface DeleteOptions extends FormatOptions {
+  yes: boolean;
+}
+
 export function createCli(
   deps: InterfaceDependencies,
   io: Partial<CliIO> = {},
 ): Cli {
-  const write = io.stdout ?? ((text: string) => process.stdout.write(text));
+  const writeOut = io.stdout ?? ((text: string) => process.stdout.write(text));
+  const writeErr = io.stderr ?? ((text: string) => process.stderr.write(text));
   return {
     run: async (argv) => {
-      const program = buildProgram(deps, write);
+      const context: RunContext = { format: "json", retryArgv: null };
+      const program = buildProgram(deps, writeOut, context);
       try {
         await program.parseAsync(argv, { from: "user" });
-        return 0;
+        return EXIT_CODES.success;
       } catch (error) {
-        if (error instanceof CommanderError) {
-          if (
-            error.code === "commander.helpDisplayed" ||
-            error.code === "commander.version"
-          ) {
-            return 0;
-          }
-          writeEnvelope(write, {
-            ok: false,
-            error: {
-              code: commanderErrorCode(error),
-              message: error.message,
-            },
-          });
-          return error.exitCode || EXIT_USAGE_ERROR;
+        if (isSuccessfulExit(error)) {
+          return EXIT_CODES.success;
         }
-        const mapped = toInterfaceError(error);
-        writeEnvelope(write, {
-          ok: false,
-          error: { code: mapped.code, message: mapped.message },
-        });
-        return EXIT_DOMAIN_ERROR;
+        const failure = toFailure(error, program, argv, context.retryArgv);
+        writeErr(renderFailure(failure, context.format));
+        return failure.exitCode;
       }
     },
   };
@@ -105,10 +113,11 @@ export function createCli(
 function buildProgram(
   deps: InterfaceDependencies,
   write: (text: string) => void,
+  context: RunContext,
 ): Command {
   const program = new Command();
   program
-    .name("borges")
+    .name(PROGRAM)
     .description("Agent-first knowledge base CLI")
     .version("0.1.0")
     .exitOverride()
@@ -132,9 +141,10 @@ function buildProgram(
       "json",
     )
     .action(async (options: SourcesListOptions) => {
-      const sources = await deps.ingestion.listSources(
-        sourceFilter(options.tenantId, options.aclTag),
-      );
+      context.format = options.format;
+      const filter = sourceFilter(options.tenantId, options.aclTag);
+      context.retryArgv = sourcesRetryArgv(filter, options.format);
+      const sources = await deps.ingestion.listSources(filter);
       emit(write, options.format, sources, () => renderSources(sources));
     });
 
@@ -153,6 +163,8 @@ function buildProgram(
       "json",
     )
     .action(async (options: IngestOptions) => {
+      context.format = options.format;
+      // No retry_argv: --file carries an absolute path, which ADR-0005 keeps out of errors.
       const input = submitDocumentInput(options);
       const job = await deps.ingestion.submitDocument(input);
       emit(write, options.format, job, () => renderJob(job));
@@ -184,7 +196,10 @@ function buildProgram(
       "json",
     )
     .action(async (options: SearchOptions) => {
-      const hits = await deps.retrieval.search(searchRequest(options));
+      context.format = options.format;
+      const request = searchRequest(options);
+      context.retryArgv = searchRetryArgv(request, options.format);
+      const hits = await deps.retrieval.search(request);
       emit(write, options.format, hits, () => renderHits(hits));
     });
 
@@ -202,9 +217,36 @@ function buildProgram(
       "json",
     )
     .action(async (options: AskOptions) => {
+      context.format = options.format;
       const request = askRequest(options);
+      context.retryArgv = askRetryArgv(request, options.format);
       const response = await deps.agent.ask(request);
       emit(write, options.format, response, () => renderAsk(response));
+    });
+
+  program
+    .command("delete")
+    .description("Delete a document and its chunks")
+    .argument("<documentId>", "document id to delete")
+    .option("-y, --yes", "confirm the destructive change", false)
+    .option(
+      "--format <format>",
+      "output format: json or text",
+      parseFormat,
+      "json",
+    )
+    .action(async (documentId: string, options: DeleteOptions) => {
+      context.format = options.format;
+      const id = requireDocumentId(documentId);
+      const retryArgv = deleteRetryArgv(id, options.format);
+      if (!options.yes) {
+        throw new CliConfirmationRequired(retryArgv);
+      }
+      context.retryArgv = retryArgv;
+      await deps.ingestion.deleteDocument(id);
+      emit(write, options.format, { documentId: id, deleted: true }, () =>
+        renderDeletion(id),
+      );
     });
 
   return program;
@@ -220,11 +262,91 @@ function emit(
     write(`${renderText()}\n`);
     return;
   }
-  writeEnvelope(write, { ok: true, data });
+  write(`${JSON.stringify({ ok: true, data }, null, 2)}\n`);
 }
 
-function writeEnvelope(write: (text: string) => void, payload: unknown): void {
-  write(`${JSON.stringify(payload, null, 2)}\n`);
+function renderFailure(failure: CliFailure, format: OutputFormat): string {
+  if (format === "text") {
+    return renderError(failure);
+  }
+  return `${JSON.stringify({ ok: false, error: failure.error }, null, 2)}\n`;
+}
+
+function isSuccessfulExit(error: unknown): boolean {
+  if (!(error instanceof CommanderError)) {
+    return false;
+  }
+  if (
+    error.code === "commander.helpDisplayed" ||
+    error.code === "commander.version"
+  ) {
+    return true;
+  }
+  // Commander reports explicit `help` and a missing subcommand with the same
+  // code; only the former exits 0 and has already written help to stdout.
+  return error.code === "commander.help" && error.exitCode === 0;
+}
+
+function toFailure(
+  error: unknown,
+  program: Command,
+  argv: readonly string[],
+  retryArgv: readonly string[] | null,
+): CliFailure {
+  if (error instanceof CommanderError) {
+    if (error.code === "commander.help") {
+      return argv[0] === "help"
+        ? usageFailure("unknown_command", `unknown command '${argv[1] ?? ""}'`)
+        : usageFailure("missing_command", missingCommandMessage(program, argv));
+    }
+    const message = error.message.replace(/^error:\s*/, "");
+    return error.code === "commander.unknownCommand"
+      ? usageFailure("unknown_command", message)
+      : usageFailure("invalid_argument", message);
+  }
+  return failureFromError(error, retryArgv);
+}
+
+function missingCommandMessage(
+  program: Command,
+  argv: readonly string[],
+): string {
+  const command = deepestCommand(program, argv);
+  const path = commandPath(command);
+  const available = command.commands
+    .map((candidate) => candidate.name())
+    .filter((name) => name !== "help");
+  return available.length === 0
+    ? `${path} has no subcommands`
+    : `${path} needs one of: ${available.join(", ")}`;
+}
+
+function deepestCommand(program: Command, argv: readonly string[]): Command {
+  let command = program;
+  for (const token of argv) {
+    if (token.startsWith("-")) {
+      break;
+    }
+    const next = command.commands.find(
+      (candidate) =>
+        candidate.name() === token || candidate.aliases().includes(token),
+    );
+    if (!next) {
+      break;
+    }
+    command = next;
+  }
+  return command;
+}
+
+function commandPath(command: Command): string {
+  const names: string[] = [];
+  let current: Command | null = command;
+  while (current !== null) {
+    names.unshift(current.name());
+    current = current.parent;
+  }
+  return names.join(" ");
 }
 
 function sourceFilter(
@@ -248,7 +370,7 @@ function submitDocumentInput(options: IngestOptions): SubmitDocumentInput {
   };
 }
 
-function searchRequest(options: SearchOptions) {
+function searchRequest(options: SearchOptions): SearchRequest {
   const aclTags = options.aclTag ?? [];
   return buildSearchRequest({
     query: requireOption(options.query, "--query"),
@@ -271,9 +393,83 @@ function askRequest(options: AskOptions): AskRequest {
   };
 }
 
+function sourcesRetryArgv(
+  filter: SourceFilter,
+  format: OutputFormat,
+): string[] {
+  return withFormat(
+    [
+      PROGRAM,
+      "sources",
+      "list",
+      ...(filter.tenantId === undefined
+        ? []
+        : ["--tenant-id", filter.tenantId]),
+      ...(filter.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
+    ],
+    format,
+  );
+}
+
+function searchRetryArgv(
+  request: SearchRequest,
+  format: OutputFormat,
+): string[] {
+  return withFormat(
+    [
+      PROGRAM,
+      "search",
+      "--query",
+      request.query,
+      ...request.sourceIds.flatMap((sourceId) => ["--source-id", sourceId]),
+      "--mode",
+      request.mode,
+      "--top-k",
+      String(request.topK),
+      ...(request.tenantId === undefined
+        ? []
+        : ["--tenant-id", request.tenantId]),
+      ...(request.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
+    ],
+    format,
+  );
+}
+
+function askRetryArgv(request: AskRequest, format: OutputFormat): string[] {
+  return withFormat(
+    [
+      PROGRAM,
+      "ask",
+      "--query",
+      request.query,
+      ...request.sourceIds.flatMap((sourceId) => ["--source-id", sourceId]),
+      ...(request.tenantId === undefined
+        ? []
+        : ["--tenant-id", request.tenantId]),
+      ...(request.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
+    ],
+    format,
+  );
+}
+
+function deleteRetryArgv(documentId: string, format: OutputFormat): string[] {
+  return withFormat([PROGRAM, "delete", documentId, "--yes"], format);
+}
+
+function withFormat(argv: string[], format: OutputFormat): string[] {
+  return format === "text" ? [...argv, "--format", "text"] : argv;
+}
+
 function requireOption(value: string | undefined, name: string): string {
   if (value === undefined || value.trim().length === 0) {
     throw new InvalidArgumentError(`required option ${name} not specified`);
+  }
+  return value;
+}
+
+function requireDocumentId(value: string | undefined): string {
+  if (value === undefined || value.trim().length === 0) {
+    throw new InvalidArgumentError("documentId must not be empty");
   }
   return value;
 }
@@ -313,10 +509,4 @@ function parseTopK(value: string): number {
     );
   }
   return parsed;
-}
-
-function commanderErrorCode(error: CommanderError): string {
-  return error.code === "commander.unknownCommand"
-    ? "unknown_command"
-    : "invalid_request";
 }

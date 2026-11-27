@@ -2,6 +2,7 @@ import type { AskResponse } from "../../agent/index.js";
 import type { Anchor } from "../../contracts/evidence-ir.js";
 import type { IngestionJobView, SourceView } from "../../ingestion/index.js";
 import type { SearchHit } from "../../retrieval/index.js";
+import type { CliFailure } from "./failures.js";
 
 export function renderSources(sources: readonly SourceView[]): string {
   if (sources.length === 0) {
@@ -13,6 +14,10 @@ export function renderSources(sources: readonly SourceView[]): string {
         `${source.sourceId}  ${source.name}  tenant=${source.tenantId}  acl=[${source.aclTags.join(", ")}]`,
     )
     .join("\n");
+}
+
+export function renderDeletion(documentId: string): string {
+  return `Deleted document ${documentId}.`;
 }
 
 export function renderJob(job: IngestionJobView): string {
@@ -54,6 +59,18 @@ export function renderAsk(response: AskResponse): string {
     );
   }
   return lines.join("\n");
+}
+
+export function renderError(failure: CliFailure): string {
+  const { error } = failure;
+  const lines = [`error: ${error.code}: ${error.message}`];
+  if (error.hint !== undefined) {
+    lines.push(`hint: ${error.hint}`);
+  }
+  if (error.retry_argv !== undefined) {
+    lines.push(`retry: ${error.retry_argv.join(" ")}`);
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 function formatAnchor(anchor: Anchor): string {
