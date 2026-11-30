@@ -6,8 +6,8 @@
 
 ## 交付物
 
-- 实现 `apps/server/src/agent/`：基于 Pi SDK（`pi-ai` / `pi-agent-core`）封装多轮检索分析循环，注册 `hybrid`、`hyperedge` 与 `rg` 工具，落实强制 `Citation` 回溯校验与低相关性拒答守卫。
-- 实现 `apps/server/src/interfaces/http/`（Fastify REST + OpenAPI）、`interfaces/mcp/`（`@modelcontextprotocol/sdk` MCP Server）与 `interfaces/cli/`（Agent-First `borges` CLI，默认 JSON 信封 + `--format text`）。
+- 实现 `apps/server/src/agent/`。基于 Pi SDK 的 `pi-ai` 与 `pi-agent-core` 封装多轮检索分析循环。注册 `hybrid`、`hyperedge` 与 `rg` 工具。落实强制 `Citation` 回溯校验与低相关性拒答守卫。
+- 实现 `apps/server/src/interfaces/http/`，用 Fastify REST 与 OpenAPI。实现 `interfaces/mcp/`，用 `@modelcontextprotocol/sdk`。实现 `interfaces/cli/`，即 Agent-First `borges` CLI，默认 JSON 信封与 `--format text`。
 - 在 `AgentSeam` 与 `InterfaceSeam` 补齐引用、拒答与协议契约测试，跑通全量 `just check`。
 
 ## 前置
