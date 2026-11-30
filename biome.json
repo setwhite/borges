@@ -1,7 +1,16 @@
 {
   "$schema": "https://biomejs.dev/schemas/1.9.4/schema.json",
   "files": {
-    "ignore": ["node_modules", "dist", "workers", "docs", "apps/server/drizzle"]
+    "ignore": [
+      "node_modules",
+      "dist",
+      "workers",
+      "docs",
+      ".tmp",
+      ".data",
+      "apps/server/drizzle",
+      "evals/cache"
+    ]
   },
   "formatter": {
     "enabled": true,

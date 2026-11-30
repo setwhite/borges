@@ -24,6 +24,18 @@ smoke-e2e:
     pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
     pnpm --filter @borges/server exec node dist/smoke/scripts/smoke-e2e.js
 
+eval-fetch *args:
+    pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
+    pnpm --filter @borges/server exec node dist/smoke/scripts/eval-fetch.js {{args}}
+
+eval-retrieval *args:
+    pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
+    pnpm --filter @borges/server exec node dist/smoke/scripts/eval.js --mode retrieval-only {{args}}
+
+eval *args:
+    pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
+    pnpm --filter @borges/server exec node dist/smoke/scripts/eval.js --mode full {{args}}
+
 parser-serve:
     cd workers/parser && uv run python -m borges_parser.app
 

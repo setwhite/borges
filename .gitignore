@@ -9,3 +9,5 @@ __pycache__/
 .env
 .data/
 .tmp/
+evals/cache/
+docs/evals/*.json
