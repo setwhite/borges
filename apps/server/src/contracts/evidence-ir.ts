@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const PageAnchorSchema = z
+const PageAnchorSchema = z
   .object({
     kind: z.literal("page"),
     pageNumber: z.number().int().min(1),
@@ -8,7 +8,7 @@ export const PageAnchorSchema = z
   })
   .strict();
 
-export const TimeAnchorSchema = z
+const TimeAnchorSchema = z
   .object({
     kind: z.literal("time"),
     startMs: z.number().int().min(0),
@@ -20,7 +20,7 @@ export const TimeAnchorSchema = z
     message: "startMs must be strictly less than endMs",
   });
 
-export const LineAnchorSchema = z
+const LineAnchorSchema = z
   .object({
     kind: z.literal("line"),
     filePath: z.string().min(1),
