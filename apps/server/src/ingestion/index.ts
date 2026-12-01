@@ -265,8 +265,7 @@ export function createIngestionService(
   }
 
   async function listSources(filter: SourceFilter = {}): Promise<SourceView[]> {
-    const tenantId = filter.tenantId?.trim() || DEFAULT_TENANT_ID;
-    const aclTags = unique(filter.aclTags ?? []);
+    const { tenantId, aclTags } = resolveScope(filter);
     const rows = await db
       .select({
         sourceId: sources.id,
@@ -292,13 +291,13 @@ export function createIngestionService(
         "source name must not be empty",
       );
     }
-    const tenantId = input.tenantId?.trim() || DEFAULT_TENANT_ID;
+    const { tenantId, aclTags } = resolveScope(input);
     const [row] = await db
       .insert(sources)
       .values({
         name,
         tenantId,
-        acl: unique(input.aclTags ?? []),
+        acl: aclTags,
         extractHyperedge: input.extractHyperedge ?? false,
       })
       .returning({
@@ -319,8 +318,7 @@ export function createIngestionService(
     input: ListDocumentsInput,
   ): Promise<DocumentView[]> {
     requireUuid(input.sourceId, "sourceId");
-    const tenantId = input.tenantId?.trim() || DEFAULT_TENANT_ID;
-    const aclTags = unique(input.aclTags ?? []);
+    const { tenantId, aclTags } = resolveScope(input);
     const [source] = await db
       .select({ id: sources.id })
       .from(sources)
@@ -736,6 +734,16 @@ function textArrayLiteral(values: readonly string[]): SQL {
 
 function unique(values: readonly string[]): string[] {
   return [...new Set(values)];
+}
+
+function resolveScope(scope: {
+  tenantId?: string;
+  aclTags?: readonly string[];
+}): { tenantId: string; aclTags: string[] } {
+  return {
+    tenantId: scope.tenantId?.trim() || DEFAULT_TENANT_ID,
+    aclTags: unique(scope.aclTags ?? []),
+  };
 }
 
 function toSourceView(row: {
