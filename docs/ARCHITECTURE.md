@@ -64,7 +64,7 @@ Borges 面向企业场景，是多模态知识库与智能体系统。TypeScript
 测试只允许经以下公开边界验证行为。禁止 mock 内部协作者，禁止绕过边界查库。
 
 - `ParserWorkerSeam`：本地 FastAPI 服务的 `GET /health` 与 `POST /parse` 接口。
-- `IngestionSeam`：`apps/server/src/ingestion/index.ts` 的 `createIngestionService()` 返回的 `submitDocument`、`getJob`、`deleteDocument`、`listSources`。
+- `IngestionSeam`：`apps/server/src/ingestion/index.ts` 的 `createIngestionService()` 返回的 `submitDocument`、`getJob`、`deleteDocument`、`listSources`、`createSource`、`listDocuments`。
 - `RetrievalSeam`：`apps/server/src/retrieval/index.ts` 的 `createRetrievalService()` 与 `createDefaultRetrievalService()` 返回的 `search`。
 - `AgentSeam`：`apps/server/src/agent/index.ts` 的 `ask`。
 - `InterfaceSeam`：HTTP REST 端点、MCP 工具调用与 `borges` CLI 命令入口。

@@ -1,6 +1,8 @@
 import { Command, CommanderError, InvalidArgumentError } from "commander";
 import type { AskRequest } from "../../agent/index.js";
 import type {
+  CreateSourceInput,
+  ListDocumentsInput,
   SourceFilter,
   SubmitDocumentInput,
 } from "../../ingestion/index.js";
@@ -23,9 +25,11 @@ import {
 import {
   renderAsk,
   renderDeletion,
+  renderDocuments,
   renderError,
   renderHits,
   renderJob,
+  renderSource,
   renderSources,
 } from "./text.js";
 
@@ -53,6 +57,20 @@ interface FormatOptions {
 }
 
 interface SourcesListOptions extends FormatOptions {
+  tenantId?: string;
+  aclTag?: string[];
+}
+
+interface SourcesCreateOptions extends FormatOptions {
+  name: string;
+  extractHyperedge?: boolean;
+  tenantId?: string;
+  aclTag?: string[];
+}
+
+interface DocumentsListOptions extends FormatOptions {
+  sourceId: string;
+  includeInactive?: boolean;
   tenantId?: string;
   aclTag?: string[];
 }
@@ -127,9 +145,11 @@ function buildProgram(
       writeErr: () => {},
     });
 
-  program
+  const sourcesCommand = program
     .command("sources")
-    .description("Inspect knowledge base sources")
+    .description("Inspect knowledge base sources");
+
+  sourcesCommand
     .command("list")
     .description("List visible sources")
     .option("--tenant-id <tenantId>", "tenant scope")
@@ -146,6 +166,52 @@ function buildProgram(
       context.retryArgv = sourcesRetryArgv(filter, options.format);
       const sources = await deps.ingestion.listSources(filter);
       emit(write, options.format, sources, () => renderSources(sources));
+    });
+
+  sourcesCommand
+    .command("create")
+    .description("Create a knowledge base source")
+    .option("--name <name>", "source name")
+    .option("--extract-hyperedge", "extract hyperedges from documents", false)
+    .option("--tenant-id <tenantId>", "tenant scope")
+    .option("--acl-tag <aclTag>", "ACL tag", collect, [])
+    .option(
+      "--format <format>",
+      "output format: json or text",
+      parseFormat,
+      "json",
+    )
+    .action(async (options: SourcesCreateOptions) => {
+      context.format = options.format;
+      const input = sourcesCreateInput(options);
+      context.retryArgv = sourcesCreateRetryArgv(input, options.format);
+      const source = await deps.ingestion.createSource(input);
+      emit(write, options.format, source, () => renderSource(source));
+    });
+
+  const documentsCommand = program
+    .command("documents")
+    .description("Inspect ingested documents");
+
+  documentsCommand
+    .command("list")
+    .description("List documents in a source")
+    .option("--source-id <sourceId>", "source id")
+    .option("--include-inactive", "include superseded versions", false)
+    .option("--tenant-id <tenantId>", "tenant scope")
+    .option("--acl-tag <aclTag>", "ACL tag filter", collect, [])
+    .option(
+      "--format <format>",
+      "output format: json or text",
+      parseFormat,
+      "json",
+    )
+    .action(async (options: DocumentsListOptions) => {
+      context.format = options.format;
+      const input = documentsListInput(options);
+      context.retryArgv = documentsListRetryArgv(input, options.format);
+      const listed = await deps.ingestion.listDocuments(input);
+      emit(write, options.format, listed, () => renderDocuments(listed));
     });
 
   program
@@ -359,6 +425,26 @@ function sourceFilter(
   };
 }
 
+function sourcesCreateInput(options: SourcesCreateOptions): CreateSourceInput {
+  const aclTags = options.aclTag ?? [];
+  return {
+    name: requireOption(options.name, "--name"),
+    ...(options.extractHyperedge === true ? { extractHyperedge: true } : {}),
+    ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+    ...(aclTags.length === 0 ? {} : { aclTags }),
+  };
+}
+
+function documentsListInput(options: DocumentsListOptions): ListDocumentsInput {
+  const aclTags = options.aclTag ?? [];
+  return {
+    sourceId: requireOption(options.sourceId, "--source-id"),
+    ...(options.includeInactive === true ? { includeInactive: true } : {}),
+    ...(options.tenantId === undefined ? {} : { tenantId: options.tenantId }),
+    ...(aclTags.length === 0 ? {} : { aclTags }),
+  };
+}
+
 function submitDocumentInput(options: IngestOptions): SubmitDocumentInput {
   const aclTags = options.aclTag ?? [];
   return {
@@ -405,6 +491,42 @@ function sourcesRetryArgv(
   format: OutputFormat,
 ): string[] {
   return withFormat([PROGRAM, "sources", "list", ...scopeArgv(filter)], format);
+}
+
+function sourcesCreateRetryArgv(
+  input: CreateSourceInput,
+  format: OutputFormat,
+): string[] {
+  return withFormat(
+    [
+      PROGRAM,
+      "sources",
+      "create",
+      "--name",
+      input.name,
+      ...(input.extractHyperedge === true ? ["--extract-hyperedge"] : []),
+      ...scopeArgv(input),
+    ],
+    format,
+  );
+}
+
+function documentsListRetryArgv(
+  input: ListDocumentsInput,
+  format: OutputFormat,
+): string[] {
+  return withFormat(
+    [
+      PROGRAM,
+      "documents",
+      "list",
+      "--source-id",
+      input.sourceId,
+      ...(input.includeInactive === true ? ["--include-inactive"] : []),
+      ...scopeArgv(input),
+    ],
+    format,
+  );
 }
 
 function searchRetryArgv(

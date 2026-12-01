@@ -2,7 +2,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { AskRequest } from "../../agent/index.js";
-import type { SourceFilter } from "../../ingestion/index.js";
+import type {
+  ListDocumentsInput,
+  SourceFilter,
+} from "../../ingestion/index.js";
 import type { RetrievalMode } from "../../retrieval/index.js";
 import type { InterfaceDependencies } from "../dependencies.js";
 import { toInterfaceError } from "../errors.js";
@@ -11,6 +14,13 @@ import { MAX_TOP_K, MIN_TOP_K, buildSearchRequest } from "../searchRequest.js";
 interface ListSourcesInput {
   tenantId?: string | undefined;
   aclTags?: string[] | undefined;
+}
+
+interface ListDocumentsToolInput {
+  sourceId: string;
+  tenantId?: string | undefined;
+  aclTags?: string[] | undefined;
+  includeInactive?: boolean | undefined;
 }
 
 interface SearchToolInput {
@@ -45,6 +55,25 @@ export function createMcpServer(deps: InterfaceDependencies): McpServer {
     },
     async (input: ListSourcesInput) =>
       await toolResult(() => deps.ingestion.listSources(sourceFilter(input))),
+  );
+
+  server.registerTool(
+    "list_documents",
+    {
+      title: "List documents",
+      description:
+        "List documents in a source visible for the given tenant and ACL tags.",
+      inputSchema: {
+        sourceId: z.string().min(1),
+        tenantId: z.string().min(1).optional(),
+        aclTags: z.array(z.string().min(1)).optional(),
+        includeInactive: z.boolean().optional(),
+      },
+    },
+    async (input: ListDocumentsToolInput) =>
+      await toolResult(() =>
+        deps.ingestion.listDocuments(listDocumentsInput(input)),
+      ),
   );
 
   server.registerTool(
@@ -107,6 +136,17 @@ async function toolResult(
       ],
     };
   }
+}
+
+function listDocumentsInput(input: ListDocumentsToolInput): ListDocumentsInput {
+  return {
+    sourceId: input.sourceId,
+    ...(input.tenantId === undefined ? {} : { tenantId: input.tenantId }),
+    ...(input.aclTags === undefined ? {} : { aclTags: input.aclTags }),
+    ...(input.includeInactive === undefined
+      ? {}
+      : { includeInactive: input.includeInactive }),
+  };
 }
 
 function sourceFilter(input: ListSourcesInput): SourceFilter {

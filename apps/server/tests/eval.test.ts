@@ -29,6 +29,7 @@ import {
   transformRgbDataset,
 } from "../src/eval/index.js";
 import type {
+  DocumentView,
   IngestionJobView,
   IngestionSeam,
   SourceView,
@@ -1280,6 +1281,14 @@ class FakeIngestion implements IngestionSeam {
 
   async listSources(): Promise<SourceView[]> {
     return [];
+  }
+
+  async createSource(): Promise<SourceView> {
+    throw new Error("FakeIngestion.createSource is not used");
+  }
+
+  async listDocuments(): Promise<DocumentView[]> {
+    throw new Error("FakeIngestion.listDocuments is not used");
   }
 }
 

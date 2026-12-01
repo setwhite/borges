@@ -6,6 +6,8 @@ import Fastify, {
 } from "fastify";
 import type { AskRequest } from "../../agent/index.js";
 import type {
+  CreateSourceInput,
+  ListDocumentsInput,
   SourceFilter,
   SubmitDocumentInput,
 } from "../../ingestion/index.js";
@@ -38,6 +40,23 @@ interface JobParams {
 
 interface DocumentParams {
   documentId: string;
+}
+
+interface SourceParams {
+  sourceId: string;
+}
+
+interface CreateSourceBody {
+  name: string;
+  tenantId?: string;
+  aclTags?: string[];
+  extractHyperedge?: boolean;
+}
+
+interface DocumentsQuery {
+  tenantId?: string;
+  aclTags?: string | string[];
+  includeInactive?: "true" | "false";
 }
 
 interface SearchBody {
@@ -87,6 +106,28 @@ const submitDocumentSchema = {
     title: { type: "string", minLength: 1 },
     tenantId: { type: "string", minLength: 1 },
     aclTags: aclTagsSchema,
+  },
+  additionalProperties: false,
+} as const;
+
+const createSourceSchema = {
+  type: "object",
+  required: ["name"],
+  properties: {
+    name: { type: "string", minLength: 1 },
+    tenantId: { type: "string", minLength: 1 },
+    aclTags: aclTagsSchema,
+    extractHyperedge: { type: "boolean" },
+  },
+  additionalProperties: false,
+} as const;
+
+const documentsQuerySchema = {
+  type: "object",
+  properties: {
+    tenantId: { type: "string", minLength: 1 },
+    aclTags: aclTagsQuerySchema,
+    includeInactive: { type: "string", enum: ["true", "false"] },
   },
   additionalProperties: false,
 } as const;
@@ -179,6 +220,28 @@ export async function createHttpApp(
       ),
   );
 
+  app.post<{ Body: CreateSourceBody }>(
+    "/sources",
+    { schema: { body: createSourceSchema } },
+    async (request, reply) =>
+      reply
+        .status(201)
+        .send(
+          await options.deps.ingestion.createSource(
+            createSourceInput(request.body),
+          ),
+        ),
+  );
+
+  app.get<{ Params: SourceParams; Querystring: DocumentsQuery }>(
+    "/sources/:sourceId/documents",
+    { schema: { querystring: documentsQuerySchema } },
+    async (request) =>
+      await options.deps.ingestion.listDocuments(
+        listDocumentsInput(request.params.sourceId, request.query),
+      ),
+  );
+
   app.post<{ Body: SubmitDocumentBody }>(
     "/documents",
     { schema: { body: submitDocumentSchema } },
@@ -234,6 +297,28 @@ function sourceFilter(
   return {
     ...(tenantId === undefined ? {} : { tenantId }),
     ...(normalized === undefined ? {} : { aclTags: normalized }),
+  };
+}
+
+function createSourceInput(body: CreateSourceBody): CreateSourceInput {
+  return {
+    name: body.name,
+    ...(body.tenantId === undefined ? {} : { tenantId: body.tenantId }),
+    ...(body.aclTags === undefined ? {} : { aclTags: body.aclTags }),
+    ...(body.extractHyperedge === undefined
+      ? {}
+      : { extractHyperedge: body.extractHyperedge }),
+  };
+}
+
+function listDocumentsInput(
+  sourceId: string,
+  query: DocumentsQuery,
+): ListDocumentsInput {
+  return {
+    sourceId,
+    ...sourceFilter(query.tenantId, query.aclTags),
+    ...(query.includeInactive === "true" ? { includeInactive: true } : {}),
   };
 }
 

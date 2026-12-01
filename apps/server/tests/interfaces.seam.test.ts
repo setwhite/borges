@@ -12,8 +12,11 @@ import {
 } from "vitest";
 import type { AskResponse } from "../src/agent/index.js";
 import {
+  type CreateSourceInput,
+  type DocumentView,
   IngestionError,
   type IngestionJobView,
+  type ListDocumentsInput,
   type SourceFilter,
   type SourceView,
   type SubmitDocumentInput,
@@ -42,6 +45,18 @@ const sourceFixture: SourceView = {
   aclTags: ["finance"],
   extractHyperedge: true,
   createdAt: "2025-01-01T00:00:00.000Z",
+};
+
+const documentFixture: DocumentView = {
+  documentId: DOCUMENT_ID,
+  sourceId: SOURCE_ID,
+  title: "handbook.md",
+  mediaType: "text/markdown",
+  contentHash: "a".repeat(64),
+  version: 2,
+  isActive: true,
+  parserEngine: "direct-text",
+  createdAt: "2025-01-02T00:00:00.000Z",
 };
 
 const hitFixture: SearchHit = {
@@ -77,12 +92,16 @@ const jobFixture: IngestionJobView = {
 interface RecordedCalls {
   sourceFilters: (SourceFilter | undefined)[];
   documents: SubmitDocumentInput[];
+  sourceCreates: CreateSourceInput[];
+  documentLists: ListDocumentsInput[];
   searches: SearchRequest[];
 }
 
 const calls: RecordedCalls = {
   sourceFilters: [],
   documents: [],
+  sourceCreates: [],
+  documentLists: [],
   searches: [],
 };
 
@@ -104,6 +123,20 @@ const deps: InterfaceDependencies = {
     },
     getJob: async (jobId) => (jobId === JOB_ID ? jobFixture : null),
     deleteDocument: async () => {},
+    createSource: async (input) => {
+      calls.sourceCreates.push(input);
+      if (ingestionError) {
+        throw ingestionError;
+      }
+      return sourceFixture;
+    },
+    listDocuments: async (input) => {
+      calls.documentLists.push(input);
+      if (ingestionError) {
+        throw ingestionError;
+      }
+      return [documentFixture];
+    },
   },
   retrieval: {
     search: async (request) => {
@@ -124,6 +157,8 @@ let app: FastifyInstance;
 function resetCalls(): void {
   calls.sourceFilters.length = 0;
   calls.documents.length = 0;
+  calls.sourceCreates.length = 0;
+  calls.documentLists.length = 0;
   calls.searches.length = 0;
   retrievalError = null;
   ingestionError = null;
@@ -170,6 +205,59 @@ describe("InterfaceSeam HTTP", () => {
     expect(calls.sourceFilters).toEqual([
       { tenantId: "default", aclTags: ["finance"] },
     ]);
+  });
+
+  it("creates a source through the ingestion seam with HTTP 201", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/sources",
+      payload: {
+        name: "handbook",
+        tenantId: "acme",
+        aclTags: ["finance"],
+        extractHyperedge: true,
+      },
+    });
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toEqual(sourceFixture);
+    expect(calls.sourceCreates).toEqual([
+      {
+        name: "handbook",
+        tenantId: "acme",
+        aclTags: ["finance"],
+        extractHyperedge: true,
+      },
+    ]);
+  });
+
+  it("lists documents through the ingestion seam", async () => {
+    const response = await app.inject({
+      method: "GET",
+      url: `/sources/${SOURCE_ID}/documents?tenantId=acme&aclTags=finance&includeInactive=true`,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual([documentFixture]);
+    expect(calls.documentLists).toEqual([
+      {
+        sourceId: SOURCE_ID,
+        tenantId: "acme",
+        aclTags: ["finance"],
+        includeInactive: true,
+      },
+    ]);
+  });
+
+  it("rejects a non-boolean includeInactive query value", async () => {
+    const response = await app.inject({
+      method: "GET",
+      url: `/sources/${SOURCE_ID}/documents?includeInactive=yes`,
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(errorOf(response).code).toBe("invalid_request");
+    expect(calls.documentLists).toEqual([]);
   });
 
   it("maps an ingestion invalid_request to a structured 400", async () => {
@@ -387,6 +475,44 @@ describe("InterfaceSeam MCP", () => {
         message: "sourceId must be a UUID: not-a-uuid",
       },
     });
+  });
+
+  it("returns visible documents from the list_documents tool", async () => {
+    const result = await client.callTool({
+      name: "list_documents",
+      arguments: { sourceId: SOURCE_ID, includeInactive: true },
+    });
+
+    expect(toolPayload(result)).toEqual([documentFixture]);
+    expect(calls.documentLists).toEqual([
+      { sourceId: SOURCE_ID, includeInactive: true },
+    ]);
+  });
+
+  it("keeps an ingestion source_not_found in list_documents errors", async () => {
+    ingestionError = new IngestionError(
+      "source_not_found",
+      `source not found: ${SOURCE_ID}`,
+    );
+
+    const result = await client.callTool({
+      name: "list_documents",
+      arguments: { sourceId: SOURCE_ID },
+    });
+
+    expect((result as { isError?: boolean }).isError).toBe(true);
+    expect(toolPayload(result)).toEqual({
+      error: {
+        code: "source_not_found",
+        message: `source not found: ${SOURCE_ID}`,
+      },
+    });
+  });
+
+  it("does not expose create_source over MCP", async () => {
+    const tools = await client.listTools();
+
+    expect(tools.tools.map((tool) => tool.name)).not.toContain("create_source");
   });
 
   it("returns domain hits from the search tool", async () => {

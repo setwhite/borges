@@ -1,19 +1,29 @@
 import type { AskResponse } from "../../agent/index.js";
 import type { Anchor } from "../../contracts/evidence-ir.js";
-import type { IngestionJobView, SourceView } from "../../ingestion/index.js";
+import type {
+  DocumentView,
+  IngestionJobView,
+  SourceView,
+} from "../../ingestion/index.js";
 import type { SearchHit } from "../../retrieval/index.js";
 import type { CliFailure } from "./failures.js";
+
+export function renderSource(source: SourceView): string {
+  return sourceLine(source);
+}
 
 export function renderSources(sources: readonly SourceView[]): string {
   if (sources.length === 0) {
     return "No sources.";
   }
-  return sources
-    .map(
-      (source) =>
-        `${source.sourceId}  ${source.name}  tenant=${source.tenantId}  acl=[${source.aclTags.join(", ")}]`,
-    )
-    .join("\n");
+  return sources.map(sourceLine).join("\n");
+}
+
+export function renderDocuments(documents: readonly DocumentView[]): string {
+  if (documents.length === 0) {
+    return "No documents.";
+  }
+  return documents.map(documentLine).join("\n");
 }
 
 export function renderDeletion(documentId: string): string {
@@ -71,6 +81,14 @@ export function renderError(failure: CliFailure): string {
     lines.push(`retry: ${error.retry_argv.join(" ")}`);
   }
   return `${lines.join("\n")}\n`;
+}
+
+function sourceLine(source: SourceView): string {
+  return `${source.sourceId}  ${source.name}  tenant=${source.tenantId}  acl=[${source.aclTags.join(", ")}]`;
+}
+
+function documentLine(document: DocumentView): string {
+  return `${document.documentId}  ${document.title}  v${document.version}  ${document.isActive ? "active" : "inactive"}  ${document.parserEngine}`;
 }
 
 function formatAnchor(anchor: Anchor): string {

@@ -716,4 +716,222 @@ describe("IngestionSeam", () => {
     expect(await countDocuments(sourceId)).toBe(0);
     expect(existsSync(path.join(mirrorRoot, "escape.md"))).toBe(false);
   });
+
+  it("creates a source with trimmed defaults and lists it back", async () => {
+    const service = createService();
+
+    const created = await service.createSource({
+      name: "  Handbook  ",
+      tenantId: "   ",
+    });
+    createdSourceIds.push(created.sourceId);
+
+    expect(created).toMatchObject({
+      name: "Handbook",
+      tenantId: "default",
+      aclTags: [],
+      extractHyperedge: false,
+    });
+    expect(Number.isNaN(Date.parse(created.createdAt))).toBe(false);
+    expect(await service.listSources()).toContainEqual(created);
+  });
+
+  it("creates a source with a custom tenant, deduped acl tags and hyperedge extraction", async () => {
+    const service = createService();
+
+    const created = await service.createSource({
+      name: "finance",
+      tenantId: "acme",
+      aclTags: ["finance", "finance", "legal"],
+      extractHyperedge: true,
+    });
+    createdSourceIds.push(created.sourceId);
+
+    expect(created).toMatchObject({
+      name: "finance",
+      tenantId: "acme",
+      aclTags: ["finance", "legal"],
+      extractHyperedge: true,
+    });
+    expect(
+      await service.listSources({ tenantId: "acme", aclTags: ["finance"] }),
+    ).toContainEqual(created);
+  });
+
+  it("rejects a blank source name", async () => {
+    const service = createService();
+
+    const error = await service
+      .createSource({ name: "   " })
+      .catch((rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(IngestionError);
+    expect(error).toMatchObject({
+      code: "invalid_request",
+      message: "source name must not be empty",
+    });
+  });
+
+  it("rejects a malformed document-list source id before querying Postgres", async () => {
+    const service = createService();
+
+    const error = await expectIngestionError(
+      service.listDocuments({ sourceId: "not-a-uuid" }),
+    );
+
+    expect(error.message).not.toContain("invalid input syntax for type uuid");
+  });
+
+  it("hides documents of a missing or invisible source behind source_not_found", async () => {
+    const service = createService();
+    const financeSourceId = randomUUID();
+    await db.insert(sources).values({
+      id: financeSourceId,
+      name: "finance",
+      tenantId: "acme",
+      acl: ["finance"],
+    });
+    createdSourceIds.push(financeSourceId);
+
+    await expect(
+      service.listDocuments({ sourceId: randomUUID() }),
+    ).rejects.toMatchObject({ code: "source_not_found" });
+    await expect(
+      service.listDocuments({ sourceId: financeSourceId }),
+    ).rejects.toMatchObject({ code: "source_not_found" });
+    await expect(
+      service.listDocuments({ sourceId: financeSourceId, tenantId: "acme" }),
+    ).rejects.toMatchObject({ code: "source_not_found" });
+    expect(
+      await service.listDocuments({
+        sourceId: financeSourceId,
+        tenantId: "acme",
+        aclTags: ["finance"],
+      }),
+    ).toEqual([]);
+  });
+
+  it("lists only active documents by default and every version on request", async () => {
+    const service = createService();
+    const source = await service.createSource({ name: "versions" });
+    createdSourceIds.push(source.sourceId);
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(
+      directory,
+      "versioned.md",
+      "# Legacy\n\nlegacyonlytoken appears in the first version.",
+    );
+
+    const first = await service.submitDocument({
+      sourceId: source.sourceId,
+      filePath,
+    });
+    expect(first.status).toBe("READY");
+    requireDocumentId(first.documentId);
+    await writeFile(
+      filePath,
+      "# Fresh\n\nfreshonlytoken appears in the second version.",
+      "utf8",
+    );
+    const second = await service.submitDocument({
+      sourceId: source.sourceId,
+      filePath,
+    });
+    expect(second.status).toBe("READY");
+    requireDocumentId(second.documentId);
+
+    const active = await service.listDocuments({ sourceId: source.sourceId });
+    expect(active.map((document) => document.version)).toEqual([2]);
+    expect(active[0]).toMatchObject({
+      documentId: second.documentId,
+      sourceId: source.sourceId,
+      title: "versioned.md",
+      mediaType: "text/markdown",
+      version: 2,
+      isActive: true,
+      parserEngine: "direct-text",
+    });
+    expect(active[0]?.contentHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(Number.isNaN(Date.parse(active[0]?.createdAt ?? ""))).toBe(false);
+
+    const all = await service.listDocuments({
+      sourceId: source.sourceId,
+      includeInactive: true,
+    });
+    expect(all.map((document) => document.version)).toEqual([1, 2]);
+    expect(all.map((document) => document.documentId)).toEqual([
+      first.documentId,
+      second.documentId,
+    ]);
+    expect(all.find((document) => document.version === 1)?.isActive).toBe(
+      false,
+    );
+  });
+
+  it("hides documents whose acl does not match the caller tags", async () => {
+    const service = createService();
+    const source = await service.createSource({ name: "public" });
+    createdSourceIds.push(source.sourceId);
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(
+      directory,
+      "secret.md",
+      "# Secret\n\nsecret content",
+    );
+
+    const job = await service.submitDocument({
+      sourceId: source.sourceId,
+      filePath,
+      aclTags: ["secret"],
+    });
+    expect(job.status).toBe("READY");
+
+    expect(await service.listDocuments({ sourceId: source.sourceId })).toEqual(
+      [],
+    );
+    expect(
+      await service.listDocuments({
+        sourceId: source.sourceId,
+        aclTags: ["secret"],
+      }),
+    ).toHaveLength(1);
+  });
+
+  it("hides documents whose tenant does not match the caller tenant", async () => {
+    const service = createService();
+    const source = await service.createSource({ name: "shared" });
+    createdSourceIds.push(source.sourceId);
+    const directory = await createCaseDirectory();
+    const visiblePath = await writeCaseFile(
+      directory,
+      "visible.md",
+      "# Visible\n\nvisible content",
+    );
+    const foreignPath = await writeCaseFile(
+      directory,
+      "foreign.md",
+      "# Foreign\n\nforeign content",
+    );
+
+    const visible = await service.submitDocument({
+      sourceId: source.sourceId,
+      filePath: visiblePath,
+    });
+    const foreign = await service.submitDocument({
+      sourceId: source.sourceId,
+      filePath: foreignPath,
+      tenantId: "other",
+    });
+    expect(visible.status).toBe("READY");
+    expect(foreign.status).toBe("READY");
+
+    expect(
+      (await service.listDocuments({ sourceId: source.sourceId })).map(
+        (document) => document.documentId,
+      ),
+    ).toEqual([visible.documentId]);
+    await expect(
+      service.listDocuments({ sourceId: source.sourceId, tenantId: "other" }),
+    ).rejects.toMatchObject({ code: "source_not_found" });
+  });
 });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import path from "node:path";
-import { type SQL, and, eq, inArray, sql } from "drizzle-orm";
+import { type SQL, type SQLWrapper, and, eq, inArray, sql } from "drizzle-orm";
 import type { EvidenceIR } from "../contracts/evidence-ir.js";
 import { isUuid } from "../contracts/ids.js";
 import {
@@ -65,6 +65,32 @@ export interface SourceFilter {
   aclTags?: string[];
 }
 
+export interface CreateSourceInput {
+  name: string;
+  tenantId?: string;
+  aclTags?: string[];
+  extractHyperedge?: boolean;
+}
+
+export interface ListDocumentsInput {
+  sourceId: string;
+  tenantId?: string;
+  aclTags?: string[];
+  includeInactive?: boolean;
+}
+
+export interface DocumentView {
+  documentId: string;
+  sourceId: string;
+  title: string;
+  mediaType: string;
+  contentHash: string;
+  version: number;
+  isActive: boolean;
+  parserEngine: string;
+  createdAt: string;
+}
+
 export interface SourceView {
   sourceId: string;
   name: string;
@@ -79,6 +105,8 @@ export interface IngestionSeam {
   getJob(jobId: string): Promise<IngestionJobView | null>;
   deleteDocument(documentId: string): Promise<void>;
   listSources(filter?: SourceFilter): Promise<SourceView[]>;
+  createSource(input: CreateSourceInput): Promise<SourceView>;
+  listDocuments(input: ListDocumentsInput): Promise<DocumentView[]>;
 }
 
 export interface IngestionDependencies {
@@ -250,12 +278,90 @@ export function createIngestionService(
       })
       .from(sources)
       .where(
-        and(
-          eq(sources.tenantId, tenantId),
-          sql`(${sources.acl} && ${textArrayLiteral(aclTags)} or cardinality(${sources.acl}) = 0)`,
-        ),
+        and(eq(sources.tenantId, tenantId), aclVisible(sources.acl, aclTags)),
       )
       .orderBy(sources.createdAt, sources.id);
+    return rows.map(toSourceView);
+  }
+
+  async function createSource(input: CreateSourceInput): Promise<SourceView> {
+    const name = input.name.trim();
+    if (name.length === 0) {
+      throw new IngestionError(
+        "invalid_request",
+        "source name must not be empty",
+      );
+    }
+    const tenantId = input.tenantId?.trim() || DEFAULT_TENANT_ID;
+    const [row] = await db
+      .insert(sources)
+      .values({
+        name,
+        tenantId,
+        acl: unique(input.aclTags ?? []),
+        extractHyperedge: input.extractHyperedge ?? false,
+      })
+      .returning({
+        sourceId: sources.id,
+        name: sources.name,
+        tenantId: sources.tenantId,
+        aclTags: sources.acl,
+        extractHyperedge: sources.extractHyperedge,
+        createdAt: sources.createdAt,
+      });
+    if (!row) {
+      throw new Error("failed to create source");
+    }
+    return toSourceView(row);
+  }
+
+  async function listDocuments(
+    input: ListDocumentsInput,
+  ): Promise<DocumentView[]> {
+    requireUuid(input.sourceId, "sourceId");
+    const tenantId = input.tenantId?.trim() || DEFAULT_TENANT_ID;
+    const aclTags = unique(input.aclTags ?? []);
+    const [source] = await db
+      .select({ id: sources.id })
+      .from(sources)
+      .where(
+        and(
+          eq(sources.id, input.sourceId),
+          eq(sources.tenantId, tenantId),
+          aclVisible(sources.acl, aclTags),
+        ),
+      )
+      .limit(1);
+    if (!source) {
+      throw new IngestionError(
+        "source_not_found",
+        `source not found: ${input.sourceId}`,
+      );
+    }
+    const rows = await db
+      .select({
+        documentId: documents.id,
+        sourceId: documents.sourceId,
+        title: documents.title,
+        mediaType: documents.mediaType,
+        contentHash: documents.contentHash,
+        version: documents.version,
+        isActive: documents.isActive,
+        parserEngine: documents.parserEngine,
+        createdAt: documents.createdAt,
+      })
+      .from(documents)
+      .where(
+        and(
+          eq(documents.sourceId, input.sourceId),
+          eq(documents.tenantId, tenantId),
+          aclVisible(documents.acl, aclTags),
+          ...(input.includeInactive === true
+            ? []
+            : [eq(documents.isActive, true)]),
+        ),
+      )
+      .orderBy(documents.createdAt, documents.id);
     return rows.map((row) => ({
       ...row,
       createdAt: row.createdAt.toISOString(),
@@ -442,7 +548,14 @@ export function createIngestionService(
     return job;
   }
 
-  return { submitDocument, getJob, deleteDocument, listSources };
+  return {
+    submitDocument,
+    getJob,
+    deleteDocument,
+    listSources,
+    createSource,
+    listDocuments,
+  };
 }
 
 function requireUuid(value: string, field: string): void {
@@ -609,6 +722,10 @@ function createLazyDocumentIndexer(env: NodeJS.ProcessEnv): DocumentIndexer {
   };
 }
 
+function aclVisible(acl: SQLWrapper, aclTags: readonly string[]): SQL {
+  return sql`(${acl} && ${textArrayLiteral(aclTags)} or cardinality(${acl}) = 0)`;
+}
+
 function textArrayLiteral(values: readonly string[]): SQL {
   const items = sql.join(
     values.map((value) => sql`${value}::text`),
@@ -619,6 +736,17 @@ function textArrayLiteral(values: readonly string[]): SQL {
 
 function unique(values: readonly string[]): string[] {
   return [...new Set(values)];
+}
+
+function toSourceView(row: {
+  sourceId: string;
+  name: string;
+  tenantId: string;
+  aclTags: string[];
+  extractHyperedge: boolean;
+  createdAt: Date;
+}): SourceView {
+  return { ...row, createdAt: row.createdAt.toISOString() };
 }
 
 export { IngestionError } from "./errors.js";

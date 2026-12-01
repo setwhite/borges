@@ -57,6 +57,8 @@ pnpm --filter @borges/server build
 node apps/server/dist/interfaces/http/bin.js              # 默认 127.0.0.1:3000，OpenAPI 见 /openapi.json
 node apps/server/dist/interfaces/mcp/bin.js               # MCP stdio
 node apps/server/dist/interfaces/cli/bin.js sources list  # 默认 JSON 信封
+node apps/server/dist/interfaces/cli/bin.js sources create --name handbook
+node apps/server/dist/interfaces/cli/bin.js documents list --source-id <uuid>
 node apps/server/dist/interfaces/cli/bin.js search --query revenue --source-id <uuid> --format text
 ```
 

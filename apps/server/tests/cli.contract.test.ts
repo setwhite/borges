@@ -5,7 +5,13 @@ import {
   type AskResponse,
 } from "../src/agent/index.js";
 import { IngestionError } from "../src/ingestion/index.js";
-import type { IngestionJobView, SourceView } from "../src/ingestion/index.js";
+import type {
+  CreateSourceInput,
+  DocumentView,
+  IngestionJobView,
+  ListDocumentsInput,
+  SourceView,
+} from "../src/ingestion/index.js";
 import {
   type CliErrorBody,
   type InterfaceDependencies,
@@ -31,6 +37,18 @@ const sourceFixture: SourceView = {
   aclTags: ["finance"],
   extractHyperedge: true,
   createdAt: "2025-01-01T00:00:00.000Z",
+};
+
+const documentFixture: DocumentView = {
+  documentId: DOCUMENT_ID,
+  sourceId: SOURCE_ID,
+  title: "handbook.md",
+  mediaType: "text/markdown",
+  contentHash: "a".repeat(64),
+  version: 2,
+  isActive: true,
+  parserEngine: "direct-text",
+  createdAt: "2025-01-02T00:00:00.000Z",
 };
 
 const hitFixture: SearchHit = {
@@ -63,15 +81,30 @@ const jobFixture: IngestionJobView = {
   errorMessage: null,
 };
 
-type InjectedOperation = "submitDocument" | "search" | "ask" | "deleteDocument";
+type InjectedOperation =
+  | "submitDocument"
+  | "search"
+  | "ask"
+  | "deleteDocument"
+  | "createSource"
+  | "listDocuments";
 
 interface Calls {
   deletes: string[];
   searches: SearchRequest[];
   asks: AskRequest[];
+  sourceCreates: CreateSourceInput[];
+  documentLists: ListDocumentsInput[];
 }
 
-const calls: Calls = { deletes: [], searches: [], asks: [] };
+const calls: Calls = {
+  deletes: [],
+  searches: [],
+  asks: [],
+  sourceCreates: [],
+  documentLists: [],
+};
+let documentListResult: DocumentView[] = [documentFixture];
 const injected: Partial<Record<InjectedOperation, unknown>> = {};
 
 const deps: InterfaceDependencies = {
@@ -80,6 +113,16 @@ const deps: InterfaceDependencies = {
     submitDocument: async () => {
       throwInjected("submitDocument");
       return jobFixture;
+    },
+    createSource: async (input) => {
+      calls.sourceCreates.push(input);
+      throwInjected("createSource");
+      return sourceFixture;
+    },
+    listDocuments: async (input) => {
+      calls.documentLists.push(input);
+      throwInjected("listDocuments");
+      return documentListResult;
     },
     getJob: async () => jobFixture,
     deleteDocument: async (documentId) => {
@@ -107,6 +150,9 @@ beforeEach(() => {
   calls.deletes.length = 0;
   calls.searches.length = 0;
   calls.asks.length = 0;
+  calls.sourceCreates.length = 0;
+  calls.documentLists.length = 0;
+  documentListResult = [documentFixture];
   for (const operation of Object.keys(injected) as InjectedOperation[]) {
     delete injected[operation];
   }
@@ -230,6 +276,275 @@ describe("CLI usage errors", () => {
     const error = errorBody(result.stderr);
     expect(error.code).toBe("missing_command");
     expect(error.message).toContain("list");
+  });
+});
+
+describe("CLI sources create", () => {
+  it("creates a source and prints the JSON envelope", async () => {
+    const result = await runCli([
+      "sources",
+      "create",
+      "--name",
+      "handbook",
+      "--extract-hyperedge",
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: sourceFixture,
+    });
+    expect(result.stderr).toBe("");
+    expect(calls.sourceCreates).toEqual([
+      {
+        name: "handbook",
+        extractHyperedge: true,
+        tenantId: "acme",
+        aclTags: ["finance"],
+      },
+    ]);
+  });
+
+  it("renders the single source line with --format text", async () => {
+    const result = await runCli([
+      "sources",
+      "create",
+      "--name",
+      "handbook",
+      "--format",
+      "text",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(
+      `${SOURCE_ID}  handbook  tenant=default  acl=[finance]\n`,
+    );
+    expect(result.stderr).toBe("");
+  });
+
+  it("rejects a missing or blank --name with exit 2 before calling the seam", async () => {
+    for (const argv of [
+      ["sources", "create"],
+      ["sources", "create", "--name", "   "],
+    ]) {
+      const result = await runCli(argv);
+
+      expect(result.code).toBe(2);
+      expect(result.stdout).toBe("");
+      const error = errorBody(result.stderr);
+      expect(error.code).toBe("invalid_argument");
+      expect(error.message).toContain("--name");
+    }
+    expect(calls.sourceCreates).toEqual([]);
+  });
+
+  it("rebuilds retry_argv for an upstream failure", async () => {
+    injected.createSource = new RetrievalError(
+      "rg_unavailable",
+      "rg",
+      "storage unavailable",
+    );
+
+    const result = await runCli([
+      "sources",
+      "create",
+      "--name",
+      "handbook",
+      "--extract-hyperedge",
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+    ]);
+
+    expect(result.code).toBe(7);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("rg_unavailable");
+    expect(error.retryable).toBe(true);
+    expect(error.retry_argv).toEqual([
+      "borges",
+      "sources",
+      "create",
+      "--name",
+      "handbook",
+      "--extract-hyperedge",
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+    ]);
+  });
+});
+
+describe("CLI documents list", () => {
+  it("lists documents and prints the JSON envelope", async () => {
+    const result = await runCli([
+      "documents",
+      "list",
+      "--source-id",
+      SOURCE_ID,
+      "--include-inactive",
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: [documentFixture],
+    });
+    expect(result.stderr).toBe("");
+    expect(calls.documentLists).toEqual([
+      {
+        sourceId: SOURCE_ID,
+        includeInactive: true,
+        tenantId: "acme",
+        aclTags: ["finance"],
+      },
+    ]);
+  });
+
+  it("renders one line per document with --format text", async () => {
+    const result = await runCli([
+      "documents",
+      "list",
+      "--source-id",
+      SOURCE_ID,
+      "--format",
+      "text",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(
+      `${DOCUMENT_ID}  handbook.md  v2  active  direct-text\n`,
+    );
+    expect(result.stderr).toBe("");
+  });
+
+  it("renders No documents. for an empty list", async () => {
+    documentListResult = [];
+
+    const result = await runCli([
+      "documents",
+      "list",
+      "--source-id",
+      SOURCE_ID,
+      "--format",
+      "text",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("No documents.\n");
+    expect(result.stderr).toBe("");
+  });
+
+  it("rejects a bare documents group with missing_command", async () => {
+    const result = await runCli(["documents"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("missing_command");
+    expect(error.message).toContain("list");
+    expect(calls.documentLists).toEqual([]);
+  });
+
+  it("rejects a missing --source-id with exit 2", async () => {
+    const result = await runCli(["documents", "list"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("invalid_argument");
+    expect(error.message).toContain("--source-id");
+    expect(calls.documentLists).toEqual([]);
+  });
+
+  it("maps source_not_found to exit 4 without retry_argv", async () => {
+    injected.listDocuments = new IngestionError(
+      "source_not_found",
+      `source not found: ${SOURCE_ID}`,
+    );
+
+    const result = await runCli([
+      "documents",
+      "list",
+      "--source-id",
+      SOURCE_ID,
+    ]);
+
+    expect(result.code).toBe(4);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("source_not_found");
+    expect(error.retryable).toBe(false);
+    expect(error.retry_argv).toBeUndefined();
+  });
+
+  it("maps a malformed source id to exit 5 without retry_argv", async () => {
+    injected.listDocuments = new IngestionError(
+      "invalid_request",
+      "sourceId must be a UUID: not-a-uuid",
+    );
+
+    const result = await runCli([
+      "documents",
+      "list",
+      "--source-id",
+      "not-a-uuid",
+    ]);
+
+    expect(result.code).toBe(5);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("invalid_request");
+    expect(error.retryable).toBe(false);
+    expect(error.retry_argv).toBeUndefined();
+  });
+
+  it("rebuilds retry_argv for an upstream failure", async () => {
+    injected.listDocuments = new RetrievalError(
+      "rg_unavailable",
+      "rg",
+      "storage unavailable",
+    );
+
+    const result = await runCli([
+      "documents",
+      "list",
+      "--source-id",
+      SOURCE_ID,
+      "--include-inactive",
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+    ]);
+
+    expect(result.code).toBe(7);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("rg_unavailable");
+    expect(error.retryable).toBe(true);
+    expect(error.retry_argv).toEqual([
+      "borges",
+      "documents",
+      "list",
+      "--source-id",
+      SOURCE_ID,
+      "--include-inactive",
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+    ]);
   });
 });
 
