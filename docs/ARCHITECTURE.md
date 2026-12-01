@@ -23,6 +23,9 @@ Borges 面向企业场景，是多模态知识库与智能体系统。TypeScript
   - 基于 [Pi SDK](https://pi.dev/docs/latest/sdk) 驱动多轮检索与分析循环。
   - 根据问题特征自选 `hybrid`、`hyperedge` 或 `rg` 工具，并改写查询。
   - 校验每条 `Citation` 都指向真实分块与锚点。证据不足时显式拒答。
+- `apps/server/src/eval/`
+  - 离线定量评测纯逻辑切片。转译公开数据集，计算 recall@k、MRR、引用命中率与拒答归因。
+  - 对外只经 `index.ts` 暴露，只经领域 Seam 运行。不直连存储，不改检索与智能体核心算法。
 - `apps/server/src/interfaces/`
   - 薄外壳层，含 `http/`、`mcp/` 与 `cli/` 三个入口。`http/` 用 Fastify 与 OpenAPI，`mcp/` 用 MCP Server，`cli/` 是 Agent-First CLI。
   - 只负责参数解析、协议转换与响应序列化。禁止绕过领域入口直连存储。

@@ -15,13 +15,13 @@ module.exports = {
         "Cross-slice imports must go through each vertical slice public index.ts seam.",
       severity: "error",
       from: {
-        path: "^apps/server/src/(ingestion|indexing|retrieval|agent|interfaces)/",
+        path: "^apps/server/src/(ingestion|indexing|retrieval|agent|eval|interfaces)/",
       },
       to: {
-        path: "^apps/server/src/(ingestion|indexing|retrieval|agent|interfaces)/.+",
+        path: "^apps/server/src/(ingestion|indexing|retrieval|agent|eval|interfaces)/.+",
         pathNot: [
           "^apps/server/src/$1/",
-          "^apps/server/src/(ingestion|indexing|retrieval|agent|interfaces)/index\\.ts$",
+          "^apps/server/src/(ingestion|indexing|retrieval|agent|eval|interfaces)/index\\.ts$",
         ],
       },
     },

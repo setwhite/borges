@@ -11,6 +11,8 @@ Borges 是本地优先的多模态知识库。它把 PDF 与音频解析成统�
 - [x] [todo-03 入库与索引](docs/todos/todo-03-ingestion-indexing.md)：状态机、版本替换、分块与索引
 - [x] [todo-04 三模式检索](docs/todos/todo-04-tri-mode-retrieval.md)：hybrid / hyperedge / rg
 - [x] [todo-05 Pi Agent 接口](docs/todos/todo-05-pi-agent-interfaces.md)：HTTP、MCP、CLI
+- [x] [todo-06 Agent-First CLI 契约](docs/todos/todo-06-agent-first-cli.md)：JSON 信封、退出码矩阵与可执行 retry_argv
+- [x] [todo-07 离线定量评测](docs/todos/todo-07-eval-harness.md)：RGB 与 MultiHop-RAG 转译、recall@k / MRR 与归因报告
 
 验收标准见 [Phase 1 核心闭环规格](docs/specs/phase1-core.md)，共 AC1 到 AC7。
 
@@ -18,7 +20,8 @@ Borges 是本地优先的多模态知识库。它把 PDF 与音频解析成统�
 
 | 路径 | 说明 |
 | --- | --- |
-| `apps/server` | TypeScript 服务端，按 ingestion / indexing / retrieval / agent / interfaces 切片 |
+| `apps/server` | TypeScript 服务端，按 ingestion / indexing / retrieval / agent / eval / interfaces 切片 |
+| `apps/server/scripts` | 评测入口。`just eval-fetch` 抽样语料，`just eval-retrieval` 只跑检索，`just eval` 跑完整问答 |
 | `workers/parser` | Python + FastAPI 无状态解析服务，只产出 EvidenceIR |
 | `schemas/evidence-ir.schema.json` | 双端共享的契约，Pydantic 与 zod 都按它校验 |
 | `docs/` | 规格、架构、ADR、术语、todo 与审计报告 |
