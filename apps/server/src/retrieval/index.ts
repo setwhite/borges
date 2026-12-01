@@ -1,3 +1,4 @@
+import { isUuid } from "../contracts/ids.js";
 import {
   EMBEDDING_DIMENSIONS,
   type EmbeddingProvider,
@@ -118,6 +119,16 @@ function validateRequest(request: SearchRequest): void {
       "invalid_request",
       request.mode,
       `unsupported retrieval mode: ${String(request.mode)}`,
+    );
+  }
+  const malformedSourceId = request.sourceIds.find(
+    (sourceId) => !isUuid(sourceId),
+  );
+  if (malformedSourceId !== undefined) {
+    throw new RetrievalError(
+      "invalid_request",
+      request.mode,
+      `sourceIds must be UUIDs, received ${malformedSourceId}`,
     );
   }
   if (request.query.trim().length === 0) {

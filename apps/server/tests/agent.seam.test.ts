@@ -221,6 +221,35 @@ describe("AgentSeam", () => {
     expect(typeof runtime.streamFn).toBe("function");
   });
 
+  it("rejects a malformed source id before calling the model", async () => {
+    const { agent, callCount } = createScriptedAgent(
+      { search: async () => [] },
+      [
+        finalAnswer({
+          answer: "unused",
+          citationChunkIds: [],
+          refused: false,
+        }),
+      ],
+    );
+
+    const error = await agent
+      .ask({
+        query: "What is the retry budget?",
+        sourceIds: ["not-a-uuid"],
+      })
+      .then(
+        () => {
+          throw new Error("expected ask to reject");
+        },
+        (rejected: unknown) => rejected,
+      );
+
+    expect(error).toBeInstanceOf(AgentError);
+    expect(error).toMatchObject({ code: "invalid_request" });
+    expect(callCount()).toBe(0);
+  });
+
   it("answers a corpus question through the Pi agent tool loop with backfilled citations", async () => {
     const knowledgeBase = await seedKnowledgeBase();
     const { agent, callCount } = createScriptedAgent(knowledgeBase.retrieval, [

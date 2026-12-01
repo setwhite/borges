@@ -4,6 +4,7 @@ import {
   type StreamFn,
 } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import { isUuid } from "../contracts/ids.js";
 import {
   type RerankScore,
   type Reranker,
@@ -260,6 +261,15 @@ function validateRequest(request: AskRequest): void {
   }
   if (request.sourceIds.length === 0) {
     throw new AgentError("invalid_request", "sourceIds must not be empty");
+  }
+  const malformedSourceId = request.sourceIds.find(
+    (sourceId) => !isUuid(sourceId),
+  );
+  if (malformedSourceId !== undefined) {
+    throw new AgentError(
+      "invalid_request",
+      `sourceIds must be UUIDs, received ${malformedSourceId}`,
+    );
   }
 }
 

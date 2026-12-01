@@ -636,7 +636,26 @@ describe("RetrievalSeam", () => {
     );
   });
 
-  it("rejects a source id that escapes the mirror root", async () => {
+  it("rejects a malformed source id in every mode before calling any backend", async () => {
+    const corpus = await seedCorpus();
+    const embeddingCallsBefore = corpus.embedding.calls;
+
+    for (const mode of MODES) {
+      await expectRetrievalError(
+        corpus.search({
+          mode,
+          query: CODE_TOKEN,
+          topK: 5,
+          sourceIds: ["not-a-uuid"],
+        }),
+        { code: "invalid_request", mode },
+      );
+    }
+
+    expect(corpus.embedding.calls).toBe(embeddingCallsBefore);
+  });
+
+  it("rejects a path-like source id before it reaches the mirror root", async () => {
     const corpus = await seedCorpus();
 
     await expectRetrievalError(
@@ -646,7 +665,7 @@ describe("RetrievalSeam", () => {
         topK: 5,
         sourceIds: ["../../etc"],
       }),
-      { code: "rg_sandbox_escape", mode: "rg" },
+      { code: "invalid_request", mode: "rg" },
     );
   });
 

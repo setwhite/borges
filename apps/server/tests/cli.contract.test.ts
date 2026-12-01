@@ -407,6 +407,23 @@ describe("CLI domain error exit codes", () => {
     },
   );
 
+  it("maps an ingestion invalid_request from delete to exit 5 without retry_argv", async () => {
+    injected.deleteDocument = new IngestionError(
+      "invalid_request",
+      "documentId must be a UUID: not-a-uuid",
+    );
+
+    const result = await runCli(["delete", DOCUMENT_ID, "--yes"]);
+
+    expect(result.code).toBe(5);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("invalid_request");
+    expect(error.retryable).toBe(false);
+    expect(error.hint).toBeTruthy();
+    expect(error.retry_argv).toBeUndefined();
+  });
+
   it("maps an upstream failure to exit code 7, retryable true and rebuilt retry_argv", async () => {
     injected.search = new RetrievalError(
       "rg_unavailable",

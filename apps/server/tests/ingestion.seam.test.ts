@@ -15,6 +15,7 @@ import {
   createDocumentIndexer,
 } from "../src/indexing/index.js";
 import {
+  IngestionError,
   type IngestionSeam,
   type ParserWorker,
   createIngestionService,
@@ -200,6 +201,20 @@ async function bm25ActiveChunkCount(
   return row?.count ?? 0;
 }
 
+async function expectIngestionError(
+  work: Promise<unknown>,
+): Promise<IngestionError> {
+  const error = await work.then(
+    () => {
+      throw new Error("expected the ingestion call to fail, but it resolved");
+    },
+    (rejected: unknown) => rejected,
+  );
+  expect(error).toBeInstanceOf(IngestionError);
+  expect(error).toMatchObject({ code: "invalid_request" });
+  return error as IngestionError;
+}
+
 function requireDocumentId(
   documentId: string | null,
 ): asserts documentId is string {
@@ -231,6 +246,45 @@ afterAll(async () => {
 });
 
 describe("IngestionSeam", () => {
+  it("rejects a malformed source id before querying Postgres", async () => {
+    const service = createService();
+
+    const error = await expectIngestionError(
+      service.submitDocument({
+        sourceId: "not-a-uuid",
+        filePath: "/tmp/handbook.md",
+      }),
+    );
+
+    expect(error.message).not.toContain("invalid input syntax for type uuid");
+  });
+
+  it("rejects a malformed job id before querying Postgres", async () => {
+    const service = createService();
+
+    const error = await expectIngestionError(service.getJob("not-a-uuid"));
+
+    expect(error.message).not.toContain("invalid input syntax for type uuid");
+  });
+
+  it("rejects a malformed document id before deleting anything", async () => {
+    const service = createService();
+
+    const error = await expectIngestionError(
+      service.deleteDocument("not-a-uuid"),
+    );
+
+    expect(error.message).not.toContain("invalid input syntax for type uuid");
+  });
+
+  it("accepts the all-zero sentinel UUID as well formed", async () => {
+    const service = createService();
+
+    expect(
+      await service.getJob("00000000-0000-0000-0000-000000000000"),
+    ).toBeNull();
+  });
+
   it("reuses the active document when the same content is submitted twice", async () => {
     const sourceId = await createSource(false);
     const directory = await createCaseDirectory();

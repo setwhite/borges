@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import path from "node:path";
 import { type SQL, and, eq, inArray, sql } from "drizzle-orm";
 import type { EvidenceIR } from "../contracts/evidence-ir.js";
+import { isUuid } from "../contracts/ids.js";
 import {
   type DocumentIndexer,
   type PreparedIndex,
@@ -122,6 +123,7 @@ export function createIngestionService(
   async function submitDocument(
     input: SubmitDocumentInput,
   ): Promise<IngestionJobView> {
+    requireUuid(input.sourceId, "sourceId");
     const [source] = await db
       .select({
         tenantId: sources.tenantId,
@@ -230,6 +232,7 @@ export function createIngestionService(
   }
 
   async function getJob(jobId: string): Promise<IngestionJobView | null> {
+    requireUuid(jobId, "jobId");
     return readJob(db, jobId);
   }
 
@@ -260,6 +263,7 @@ export function createIngestionService(
   }
 
   async function deleteDocument(documentId: string): Promise<void> {
+    requireUuid(documentId, "documentId");
     const [document] = await db
       .select({
         sourceId: documents.sourceId,
@@ -439,6 +443,15 @@ export function createIngestionService(
   }
 
   return { submitDocument, getJob, deleteDocument, listSources };
+}
+
+function requireUuid(value: string, field: string): void {
+  if (!isUuid(value)) {
+    throw new IngestionError(
+      "invalid_request",
+      `${field} must be a UUID: ${value}`,
+    );
+  }
 }
 
 async function readJob(

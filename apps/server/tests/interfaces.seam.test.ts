@@ -11,11 +11,12 @@ import {
   it,
 } from "vitest";
 import type { AskResponse } from "../src/agent/index.js";
-import type {
-  IngestionJobView,
-  SourceFilter,
-  SourceView,
-  SubmitDocumentInput,
+import {
+  IngestionError,
+  type IngestionJobView,
+  type SourceFilter,
+  type SourceView,
+  type SubmitDocumentInput,
 } from "../src/ingestion/index.js";
 import {
   type InterfaceDependencies,
@@ -86,11 +87,15 @@ const calls: RecordedCalls = {
 };
 
 let retrievalError: unknown = null;
+let ingestionError: unknown = null;
 
 const deps: InterfaceDependencies = {
   ingestion: {
     listSources: async (filter) => {
       calls.sourceFilters.push(filter);
+      if (ingestionError) {
+        throw ingestionError;
+      }
       return [sourceFixture];
     },
     submitDocument: async (input) => {
@@ -121,6 +126,7 @@ function resetCalls(): void {
   calls.documents.length = 0;
   calls.searches.length = 0;
   retrievalError = null;
+  ingestionError = null;
 }
 
 beforeAll(async () => {
@@ -164,6 +170,21 @@ describe("InterfaceSeam HTTP", () => {
     expect(calls.sourceFilters).toEqual([
       { tenantId: "default", aclTags: ["finance"] },
     ]);
+  });
+
+  it("maps an ingestion invalid_request to a structured 400", async () => {
+    ingestionError = new IngestionError(
+      "invalid_request",
+      "sourceId must be a UUID: not-a-uuid",
+    );
+
+    const response = await app.inject({ method: "GET", url: "/sources" });
+
+    expect(response.statusCode).toBe(400);
+    expect(errorOf(response)).toEqual({
+      code: "invalid_request",
+      message: "sourceId must be a UUID: not-a-uuid",
+    });
   });
 
   it("searches through the retrieval seam and defaults topK", async () => {
@@ -346,6 +367,26 @@ describe("InterfaceSeam MCP", () => {
     expect(calls.sourceFilters).toEqual([
       { tenantId: "default", aclTags: ["finance"] },
     ]);
+  });
+
+  it("keeps an ingestion invalid_request in MCP tool errors", async () => {
+    ingestionError = new IngestionError(
+      "invalid_request",
+      "sourceId must be a UUID: not-a-uuid",
+    );
+
+    const result = await client.callTool({
+      name: "list_sources",
+      arguments: {},
+    });
+
+    expect((result as { isError?: boolean }).isError).toBe(true);
+    expect(toolPayload(result)).toEqual({
+      error: {
+        code: "invalid_request",
+        message: "sourceId must be a UUID: not-a-uuid",
+      },
+    });
   });
 
   it("returns domain hits from the search tool", async () => {

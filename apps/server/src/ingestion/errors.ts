@@ -1,4 +1,4 @@
-export type IngestionErrorCode = "source_not_found";
+export type IngestionErrorCode = "source_not_found" | "invalid_request";
 
 export class IngestionError extends Error {
   readonly code: IngestionErrorCode;
