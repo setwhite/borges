@@ -393,22 +393,18 @@ function askRequest(options: AskOptions): AskRequest {
   };
 }
 
+function scopeArgv(scope: SourceFilter): string[] {
+  return [
+    ...(scope.tenantId === undefined ? [] : ["--tenant-id", scope.tenantId]),
+    ...(scope.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
+  ];
+}
+
 function sourcesRetryArgv(
   filter: SourceFilter,
   format: OutputFormat,
 ): string[] {
-  return withFormat(
-    [
-      PROGRAM,
-      "sources",
-      "list",
-      ...(filter.tenantId === undefined
-        ? []
-        : ["--tenant-id", filter.tenantId]),
-      ...(filter.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
-    ],
-    format,
-  );
+  return withFormat([PROGRAM, "sources", "list", ...scopeArgv(filter)], format);
 }
 
 function searchRetryArgv(
@@ -426,10 +422,7 @@ function searchRetryArgv(
       request.mode,
       "--top-k",
       String(request.topK),
-      ...(request.tenantId === undefined
-        ? []
-        : ["--tenant-id", request.tenantId]),
-      ...(request.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
+      ...scopeArgv(request),
     ],
     format,
   );
@@ -443,10 +436,7 @@ function askRetryArgv(request: AskRequest, format: OutputFormat): string[] {
       "--query",
       request.query,
       ...request.sourceIds.flatMap((sourceId) => ["--source-id", sourceId]),
-      ...(request.tenantId === undefined
-        ? []
-        : ["--tenant-id", request.tenantId]),
-      ...(request.aclTags ?? []).flatMap((tag) => ["--acl-tag", tag]),
+      ...scopeArgv(request),
     ],
     format,
   );

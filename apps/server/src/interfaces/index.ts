@@ -11,6 +11,7 @@ export {
   type OutputFormat,
   createCli,
 } from "./cli/index.js";
+export type { CliErrorBody } from "./cli/failures.js";
 export {
   type AppRuntime,
   type AppRuntimeOptions,

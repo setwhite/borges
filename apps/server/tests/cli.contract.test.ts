@@ -7,6 +7,7 @@ import {
 import { IngestionError } from "../src/ingestion/index.js";
 import type { IngestionJobView, SourceView } from "../src/ingestion/index.js";
 import {
+  type CliErrorBody,
   type InterfaceDependencies,
   createCli,
 } from "../src/interfaces/index.js";
@@ -61,14 +62,6 @@ const jobFixture: IngestionJobView = {
   errorCode: null,
   errorMessage: null,
 };
-
-interface CliErrorBody {
-  code: string;
-  message: string;
-  retryable: boolean;
-  hint?: string;
-  retry_argv?: string[];
-}
 
 type InjectedOperation = "submitDocument" | "search" | "ask" | "deleteDocument";
 

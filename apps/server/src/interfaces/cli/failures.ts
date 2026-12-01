@@ -12,7 +12,6 @@ export const EXIT_CODES = {
   upstream: 7,
   confirmationRequired: 10,
   timeout: 124,
-  interrupted: 130,
 } as const;
 
 export type CliExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
