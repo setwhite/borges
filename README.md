@@ -2,9 +2,20 @@
 
 Borges 是面向企业知识库的多模态 RAG 工程原型。它把文本、代码、PDF 和音频转成带定位信息的证据。用户可以直接检索，也可以让智能体多轮查找证据，返回带出处的回答或拒答。
 
-[核心流程](docs/specs/phase1-core.md)、[CLI 契约](docs/adr/0005-agent-first-cli-contract.md)和双语评测工具已实现。先看[架构与实测边界](docs/ARCHITECTURE.md)，再按[路线图](docs/specs/phase2-roadmap.md)验证版本更新和引用是否可靠。
+## 继续开发
 
-当前只适合可信本地环境。接口没有用户鉴权，租户与 ACL 字段只是过滤条件。解析、向量化、精排和问答可能向外部服务发送文件或原文。演示请用公开或合成数据。
+[Phase 2 的五项工程改动](docs/specs/phase2-roadmap.md)已完成，包括权限隔离和可恢复的后台入库。上次完整检查在临时库通过，未迁移原开发库，也未调用付费模型。
+
+- **只想确认代码能跑**：依赖已安装时，在仓库根目录执行下面两条命令。不需要数据库、解析服务或模型密钥。
+- **要运行服务**：先按[快速开始](#快速开始)准备隔离库，再[配置身份](#配置身份)。旧向量的模型不明，不能用当前模型名回填。
+- **下一步建议**：用合成文档演示修订、任务恢复和权限隔离。真实评测与 Rerank 优化暂缓，详见[后续工作](docs/specs/phase2-roadmap.md#后续工作)。
+
+```bash
+pnpm --filter @borges/server run build
+pnpm --filter @borges/server exec vitest run tests/cli.contract.test.ts tests/interfaces.seam.test.ts tests/snapshot.test.ts
+```
+
+业务接口默认要求 API Key，按租户、角色和 ACL 限制访问。当前是应用层隔离，不提供数据库行级安全或单点登录。数据库、镜像目录和解析服务只应对可信进程开放。解析、向量化、精排和问答可能向外部服务发送文件或原文。演示请用公开或合成数据。
 
 ## 快速开始
 
@@ -18,19 +29,41 @@ pnpm install --frozen-lockfile
 test -f .env || cp .env.example .env
 ```
 
-恢复已有环境时从这里开始。确认 `DATABASE_URL` 指向本地开发库，测试会写入并清理测试数据。
+### 准备数据库
 
-**升级旧库前请备份。** 新版需要[索引配置迁移](apps/server/drizzle/0001_index_profile.sql)。迁移不会猜测历史向量的模型。已有文档但缺少配置的信源将拒绝入库和语义检索，仍可使用 rg。优先在隔离库按原文[重建并验证](docs/specs/index-compatibility.md)。
+先核对根目录 `.env` 和当前终端的 `DATABASE_URL`。下面的迁移会修改目标库，`just check` 也会写入并清理测试数据。优先使用单独创建的空库，不要直接沿用旧开发库的连接。
+
+**升级旧库前请备份。** 新版需要[索引配置迁移](apps/server/drizzle/0001_index_profile.sql)和[入库队列迁移](apps/server/drizzle/0002_ingestion_queue.sql)。旧任务没有输入副本，不会被后台执行器领取。迁移不会猜测历史向量的模型。已有文档但缺少配置的信源将拒绝入库和语义检索，仍可使用 rg。优先在隔离库按原文[重建并验证](docs/specs/index-compatibility.md)。
 
 ```bash
 just db-up                     # Docker 只在 WSL 时，改用 wsl.exe -e bash -lc 'docker compose up -d db'
 docker compose ps db           # WSL: wsl.exe -e bash -lc 'docker compose ps db'
-# 等 db 显示 healthy。新库或有未应用的迁移时运行 just db-migrate
+# 等 db 显示 healthy。确认目标是已创建的隔离库后再继续。
+just db-migrate
 just check
 pnpm --filter @borges/server run build
 ```
 
+## 配置身份
+
+在 Bash 中为本次本机演示生成一个 default 租户管理员。下面的命令不会打印密钥或修改 .env。在同一终端启动服务和 CLI。
+
+```bash
+export BORGES_API_KEY="$(node -p 'require("node:crypto").randomBytes(32).toString("base64url")')"
+export BORGES_API_KEYS="$(node -p 'JSON.stringify([{sha256:require("node:crypto").createHash("sha256").update(process.env.BORGES_API_KEY).digest("hex"),tenantId:"default",role:"admin",aclTags:[]}])')"
+```
+
+长期使用时，为每个身份单独生成随机密钥。服务端只配置 BORGES_API_KEYS，值为单行 JSON 数组，每项包含密钥的 SHA-256 小写十六进制摘要、租户、角色和标签。轮换或撤销后重启进程。不要提交密钥，不要用人类密码代替随机密钥。
+
+- HTTP：请求头使用 `Authorization: Bearer <key>`。只有 `GET /health` 允许匿名访问。远程访问需要 TLS。已移除接受本机文件路径的 `POST /documents`。
+- CLI 和 MCP：本机进程从 BORGES_API_KEY 读取当前凭证，也需要摘要列表。它们直连数据库，只能在可信机器运行。MCP 工具参数不能切换身份。
+- reader 可列出可见信源和文档、检索及问答。editor 还可在本机入库、查询可见任务。admin 还可创建信源、删除可见文档。角色不绕过租户和 ACL。评测和端到端冒烟脚本需要 default 租户的 admin。
+
+读请求省略租户和标签时使用密钥绑定的范围。显式指定时只能缩小范围。空 ACL 表示租户内可见；非空 ACL 至少匹配一个标签。信源和文档要分别满足条件。新文档默认继承信源 ACL；更新受限文档时须保留原 ACL。详见[权限规则与验证](docs/specs/phase2-roadmap.md)。
+
 ## 接口
+
+### CLI
 
 just 会加载根目录的 .env（[配置模板](.env.example)），直接运行 Node 时要显式加载。保持相同的工作目录，避免入库和检索把相对路径 `MIRROR_ROOT` 解析到不同位置。
 
@@ -42,7 +75,7 @@ read -rp '填入返回的 sourceId: ' id
 borges documents list --source-id "$id"
 ```
 
-要试一次真实入库，选用非评测信源。以下命令会写库并调用外部模型。先在 .env 配置 `EMBEDDING_*`（1536 维）和 `RERANK_*`。问答和超边抽取还需要 `OPENAI_*` 与 `LLM_MODEL`。
+要试一次真实入库，选用非评测信源。以下命令可能产生费用。入库需要配置 `EMBEDDING_*`（1536 维）。检索入口还会读取 `RERANK_*` 配置。问答和超边抽取需要 `OPENAI_*` 与 `LLM_MODEL`。
 
 ```bash
 borges ingest --source-id "$id" --file ../../README.md  # 确认 data.status 为 READY
@@ -52,14 +85,35 @@ borges ask --source-id "$id" --query 'Borges 把文档写入什么数据库？'
 
 文本和代码由主服务直读。PDF 和音频需配置相应的 MinerU 或 DeepSeek 凭据，另开终端运行 `just parser-serve`，入库时传绝对路径。
 
-其他入口在 `apps/server` 下运行：
+### 本机后台入库
 
-- HTTP：`node --env-file=../../.env dist/interfaces/http/bin.js`，默认 [OpenAPI](http://127.0.0.1:3000/openapi.json)。
+默认的 `ingest` 仍等待完成。加 `--async` 时，CLI 先保存输入副本并写入任务，再返回 `PENDING`。此时可以移动原文件。提交和执行都需 editor 或 admin。建议在同一终端、同一配置下试跑：
+
+```bash
+borges ingest --async --source-id "$id" --file ../../README.md
+read -rp '填入返回的 jobId: ' job
+borges worker --once                    # 领取最早可执行的一项，空队列返回 data: null
+borges jobs get --job-id "$job"         # 以 data.status 为准，READY 才表示成功
+```
+
+持续处理队列时运行 `borges worker`。按 Ctrl+C 会等当前任务结束再退出。执行器可能调用付费服务。进程意外退出后，重启执行器接管租约已到期的任务，不要重复提交。
+
+命令退出码为 0 不代表入库成功。看 `data.status`：`PENDING` 等待领取，`PARSING` 和 `INDEXING` 表示处理中，`READY` 表示成功，`FAILED` 时查看 `data.errorCode`。`worker --once` 不指定任务，返回的 jobId 可能不是刚提交的那一个。
+
+快照包含原文。使用受限、持久的本机目录。提交端和执行器必须共用数据库、`INGEST_SNAPSHOT_ROOT` 与 `MIRROR_ROOT`，解析服务必须能读取快照。详见[故障恢复与限制](docs/specs/phase2-roadmap.md)。
+
+### 其他入口
+
+在 `apps/server` 下运行：
+
+- HTTP：`node --env-file=../../.env dist/interfaces/http/bin.js`，用 Bearer 凭证读取 [OpenAPI](http://127.0.0.1:3000/openapi.json)。
 - MCP：`node --env-file=../../.env dist/interfaces/mcp/bin.js`，只读，使用 stdio。
 
 ## 文档
 
-[术语表](docs/GLOSSARY.md) · [架构决策](docs/adr/) · [历史审计](docs/audit/)
+- 了解实现：[架构与实测边界](docs/ARCHITECTURE.md) · [术语表](docs/GLOSSARY.md) · [架构决策](docs/adr/)
+- 核对行为：[CLI 契约](docs/adr/0005-agent-first-cli-contract.md) · [索引兼容与重建](docs/specs/index-compatibility.md) · [Phase 2 验收记录](docs/specs/phase2-roadmap.md)
+- 查历史：[Phase 1 原始规格](docs/specs/phase1-core.md) · [历史审计](docs/audit/)
 
 ## 许可证
 
