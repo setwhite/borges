@@ -14,6 +14,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   AgentError,
   type AgentSeam,
+  type AgentSearch,
   createAgentService,
   createDefaultAgentService,
   createOpenAiCompatibleRuntime,
@@ -311,6 +312,38 @@ describe("AgentSeam", () => {
     await expect(
       agent.ask({ query: "retry?", sourceIds: [randomUUID()] }),
     ).rejects.toBe(error);
+  });
+
+  it("reports only hit identities for each completed tool search, including empty results", async () => {
+    const { chunk, sourceId, retrieval } = await seedKnowledgeBase();
+    const { agent } = createScriptedAgent(retrieval, [
+      fauxAssistantMessage(fauxToolCall("search_rg", { query: "notpresent" })),
+      fauxAssistantMessage(
+        fauxToolCall("search_hybrid", { query: AGENT_TOKEN }),
+      ),
+      finalAnswer({
+        answer: "The retry budget is 3.",
+        citationChunkIds: [chunk.chunkId],
+        refused: false,
+      }),
+    ]);
+    const searches: AgentSearch[] = [];
+    const response = await agent.ask(
+      { query: "What is the retry budget?", sourceIds: [sourceId] },
+      (search) => searches.push(search),
+    );
+
+    expect(response.refused).toBe(false);
+    expect(response).not.toHaveProperty("searches");
+    expect(searches).toEqual([
+      { mode: "rg", hits: [] },
+      {
+        mode: "hybrid",
+        hits: [
+          { sourceId, chunkId: chunk.chunkId, documentId: chunk.documentId },
+        ],
+      },
+    ]);
   });
 
   it("refuses and drops citations when the model cites a chunk outside the tool results", async () => {

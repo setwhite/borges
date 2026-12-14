@@ -32,6 +32,8 @@ export const EVAL_METRIC_NOTES = [
   "recall@k and MRR deduplicate hits by documentId before ranking.",
   "allEvidenceHit counts answerable questions whose expected documents are all present in the retrieved hits.",
   "topKPrecision is computed over answerable questions only.",
+  "Retrieval metrics use the independent top-k search. Attribution uses that search in retrieval-only mode and the union of the agent's tool hits in full mode.",
+  "citationHitRate counts answerable questions with a non-refusal and at least one citation from this question's tool hits pointing to an expected document. It does not measure factual support.",
 ] as const;
 
 const LANGS: readonly EvalLang[] = ["zh", "en"];
@@ -56,6 +58,7 @@ export interface EvalReportRunInput {
   lang: EvalLangFilter;
   topK: number;
   sourceIds: string[];
+  indexProfiles: Record<string, string>;
   startedAt: string;
   finishedAt: string;
   gitCommit: string | null;
@@ -337,6 +340,7 @@ export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
       lang: input.run.lang,
       topK: input.run.topK,
       sourceIds: input.run.sourceIds,
+      indexProfiles: input.run.indexProfiles,
       startedAt: input.run.startedAt,
       finishedAt: input.run.finishedAt,
       durationMs: durationMs(input.run.startedAt, input.run.finishedAt),

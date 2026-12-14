@@ -1,4 +1,5 @@
 import type { Anchor } from "../contracts/evidence-ir.js";
+import type { RetrievalMode, SearchHit } from "../retrieval/index.js";
 
 export interface Citation {
   chunkId: string;
@@ -19,6 +20,14 @@ export interface AskResponse {
   refused: boolean;
 }
 
+export interface AgentSearch {
+  mode: RetrievalMode;
+  hits: Pick<SearchHit, "chunkId" | "documentId" | "sourceId">[];
+}
+
 export interface AgentSeam {
-  ask(request: AskRequest): Promise<AskResponse>;
+  ask(
+    request: AskRequest,
+    onSearch?: (search: AgentSearch) => void,
+  ): Promise<AskResponse>;
 }

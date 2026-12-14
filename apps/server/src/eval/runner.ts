@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { access, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentSeam } from "../agent/index.js";
+import type { AgentSeam, AgentSearch } from "../agent/index.js";
 import type { IngestionSeam } from "../ingestion/index.js";
 import type { RetrievalSeam } from "../retrieval/index.js";
 import {
@@ -48,7 +48,8 @@ const manifestDocumentSchema = z.object({
 });
 
 const manifestSchema = z.object({
-  schemaVersion: z.literal(2),
+  schemaVersion: z.literal(3),
+  indexProfile: z.string().regex(/^[0-9a-f]{64}$/),
   datasetName: z.string().min(1),
   sourceId: z.string().min(1),
   lang: evalLangSchema,
@@ -56,15 +57,7 @@ const manifestSchema = z.object({
   documents: z.array(manifestDocumentSchema),
 });
 
-const legacyManifestSchema = z.object({
-  schemaVersion: z.literal(1),
-  datasetName: z.string().min(1),
-  sourceId: z.string().min(1),
-  documents: z.array(manifestDocumentSchema),
-});
-
 type EvalIngestManifest = z.infer<typeof manifestSchema>;
-type LegacyEvalIngestManifest = z.infer<typeof legacyManifestSchema>;
 type ManifestEntry = EvalIngestManifest["documents"][number];
 
 export interface EvalRunnerDependencies {
@@ -77,6 +70,7 @@ export interface EvalRunnerDependencies {
   mode: EvalRunMode;
   lang?: EvalLangFilter;
   reingest?: boolean;
+  ensureSources?: (langs: EvalLang[]) => Promise<void>;
   now?: () => number;
   wallClock?: () => Date;
 }
@@ -86,6 +80,7 @@ export interface EvalRunResult {
   results: EvalQuestionResult[];
   ingest: EvalIngestSummary;
   sourceIds: string[];
+  indexProfiles: Record<string, string>;
   startedAt: string;
   finishedAt: string;
 }
@@ -149,7 +144,8 @@ export async function runEval(
       : [lang];
 
   const startedAt = wallClock().toISOString();
-  const ingestedByLang = new Map<EvalLang, IngestedCorpus>();
+  // Validate every source and manifest before the first write, including --reingest.
+  const plans: IngestCorpusInput[] = [];
   for (const language of activeLangs) {
     const documents = dataset.documents.filter(
       (document) => document.lang === language,
@@ -161,16 +157,22 @@ export async function runEval(
     }
     const manifestPath = path.join(datasetDir, EVAL_MANIFEST_FILES[language]);
     const sourceId = dependencies.sourceIds[language];
+    const indexProfile =
+      await dependencies.ingestion.checkIndexProfile(sourceId);
     const previousManifest = await readManifest(manifestPath);
-    const legacyManifest = previousManifest
-      ? null
-      : await readLegacyManifest(path.join(datasetDir, LEGACY_MANIFEST_FILE));
-    const inheritedManifest =
-      previousManifest ??
-      (legacyManifest?.sourceId === sourceId
-        ? legacyToManifest(legacyManifest, language)
-        : null);
-    const ingested = await ingestCorpus({
+    if (
+      previousManifest &&
+      (previousManifest.indexProfile !== indexProfile ||
+        previousManifest.datasetName !== dataset.name ||
+        previousManifest.sourceId !== sourceId ||
+        previousManifest.lang !== language)
+    ) {
+      throw new Error(
+        "eval manifest does not match the source, dataset or index profile; use an isolated dataset copy",
+      );
+    }
+    plans.push({
+      indexProfile,
       ingestion: dependencies.ingestion,
       dataset,
       datasetDir,
@@ -178,11 +180,15 @@ export async function runEval(
       lang: language,
       sourceId,
       reingest: dependencies.reingest ?? false,
-      previousManifest: inheritedManifest,
+      previousManifest,
       manifestPath,
       now: wallClock,
     });
-    ingestedByLang.set(language, ingested);
+  }
+  await dependencies.ensureSources?.(activeLangs);
+  const ingestedByLang = new Map<EvalLang, IngestedCorpus>();
+  for (const plan of plans) {
+    ingestedByLang.set(plan.lang, await ingestCorpus(plan));
   }
 
   const results: EvalQuestionResult[] = [];
@@ -210,7 +216,10 @@ export async function runEval(
     dataset,
     results,
     ingest: sumIngest([...ingestedByLang.values()].map((item) => item.summary)),
-    sourceIds: activeLangs.map((language) => dependencies.sourceIds[language]),
+    sourceIds: plans.map((plan) => plan.sourceId),
+    indexProfiles: Object.fromEntries(
+      plans.map((plan) => [plan.sourceId, plan.indexProfile]),
+    ),
     startedAt,
     finishedAt,
   };
@@ -224,6 +233,7 @@ interface IngestCorpusInput {
   lang: EvalLang;
   sourceId: string;
   reingest: boolean;
+  indexProfile: string;
   previousManifest: EvalIngestManifest | null;
   manifestPath: string;
   now: () => Date;
@@ -231,13 +241,26 @@ interface IngestCorpusInput {
 
 async function ingestCorpus(input: IngestCorpusInput): Promise<IngestedCorpus> {
   const entries = new Map<string, ManifestEntry>();
-  if (
-    input.previousManifest &&
-    input.previousManifest.sourceId === input.sourceId &&
-    input.previousManifest.lang === input.lang
-  ) {
+  if (input.previousManifest) {
+    // A restored or partially reingested source can have new IDs for the same files.
+    const active = await input.ingestion.listDocuments({
+      sourceId: input.sourceId,
+    });
+    // A source that was empty during preflight may have been bound by a
+    // concurrent writer. Recheck after taking the snapshot of IDs we may delete.
+    if (
+      active.length &&
+      (await input.ingestion.checkIndexProfile(input.sourceId)) !==
+        input.indexProfile
+    ) {
+      throw new Error("eval index profile changed after preflight");
+    }
+    const byTitle = new Map(active.map((doc) => [doc.title, doc]));
     for (const entry of input.previousManifest.documents) {
-      entries.set(entry.title, entry);
+      const current = byTitle.get(entry.title);
+      if (current?.contentHash === entry.sha256) {
+        entries.set(entry.title, { ...entry, documentId: current.documentId });
+      }
     }
   }
 
@@ -260,7 +283,7 @@ async function ingestCorpus(input: IngestCorpusInput): Promise<IngestedCorpus> {
       documentId = previous.documentId;
       reused += 1;
     } else {
-      if (previous && (input.reingest || previous.sha256 !== sha256)) {
+      if (previous) {
         await input.ingestion.deleteDocument(previous.documentId);
         deleted += 1;
       }
@@ -302,7 +325,8 @@ async function ingestCorpus(input: IngestCorpusInput): Promise<IngestedCorpus> {
   }
 
   const manifest: EvalIngestManifest = {
-    schemaVersion: 2,
+    schemaVersion: 3,
+    indexProfile: input.indexProfile,
     datasetName: input.dataset.name,
     sourceId: input.sourceId,
     lang: input.lang,
@@ -364,33 +388,42 @@ async function evaluateQuestion(
   }));
 
   let agent: EvalQuestionResult["agent"] = null;
+  const matchedAgentDocs = new Set<string>();
   if (input.agent) {
+    const searches: AgentSearch[] = [];
     const agentStarted = input.clock();
-    const response = await input.agent.ask({
-      query: input.question.query,
-      sourceIds: [input.sourceId],
-    });
-    const latencyMs = elapsed(agentStarted, input.clock());
-    const documentIdByChunkId = new Map(
-      hits.map((hit) => [hit.chunkId, hit.documentId]),
+    const response = await input.agent.ask(
+      { query: input.question.query, sourceIds: [input.sourceId] },
+      (search) => searches.push(search),
     );
+    const latencyMs = elapsed(agentStarted, input.clock());
+
+    // The agent may rewrite the query, change modes or retrieve beyond top-k.
+    const documentIdByChunkId = new Map<string, string>();
+    for (const search of searches) {
+      for (const hit of search.hits) {
+        if (hit.sourceId !== input.sourceId) {
+          continue;
+        }
+        documentIdByChunkId.set(hit.chunkId, hit.documentId);
+        const title = input.titlesByDocumentId.get(hit.documentId);
+        if (
+          title !== undefined &&
+          input.question.expectedDocTitles.includes(title)
+        ) {
+          matchedAgentDocs.add(hit.documentId);
+        }
+      }
+    }
     const citationDocumentIds = new Set<string>();
-    let citationMatchedExpected = false;
     for (const citation of response.citations) {
       const documentId = documentIdByChunkId.get(citation.chunkId);
-      if (!documentId) {
-        continue;
-      }
-      citationDocumentIds.add(documentId);
-      const title = input.titlesByDocumentId.get(documentId);
-      if (
-        title !== undefined &&
-        input.question.expectedDocTitles.includes(title)
-      ) {
-        citationMatchedExpected = true;
+      if (citation.sourceId === input.sourceId && documentId) {
+        citationDocumentIds.add(documentId);
       }
     }
     agent = {
+      searches,
       refused: response.refused,
       answer: response.answer,
       answerMatched:
@@ -402,7 +435,9 @@ async function evaluateQuestion(
       citationCount: response.citations.length,
       citationChunkIds: response.citations.map((citation) => citation.chunkId),
       citationDocumentIds: [...citationDocumentIds],
-      citationMatchedExpected,
+      citationMatchedExpected: [...citationDocumentIds].some((id) =>
+        matchedAgentDocs.has(id),
+      ),
       latencyMs,
     };
   }
@@ -427,7 +462,9 @@ async function evaluateQuestion(
     ...result,
     attribution: attributeEvalQuestion({
       expectRefusal: result.expectRefusal,
-      matchedExpectedDocs: matchedTitles(result).size,
+      matchedExpectedDocs: agent
+        ? matchedAgentDocs.size
+        : matchedTitles(result).size,
       expectedDocs: result.expectedDocTitles.length,
       agent: result.agent,
     }),
@@ -441,52 +478,28 @@ async function readManifest(
   try {
     content = await readFile(manifestPath, "utf8");
   } catch (error) {
-    if (isNotFound(error)) {
-      return null;
+    if (!isNotFound(error)) throw error;
+    try {
+      await access(path.join(path.dirname(manifestPath), LEGACY_MANIFEST_FILE));
+    } catch (legacyError) {
+      if (isNotFound(legacyError)) return null;
+      throw legacyError;
     }
-    throw error;
+    throw new Error(
+      "legacy eval manifest has no index profile; use an isolated dataset copy",
+    );
   }
   try {
-    return manifestSchema.parse(JSON.parse(content));
+    const data: unknown = JSON.parse(content);
+    if (z.object({ schemaVersion: z.literal(2) }).safeParse(data).success) {
+      throw new Error(
+        "legacy eval manifest has no index profile; use an isolated dataset copy",
+      );
+    }
+    return manifestSchema.parse(data);
   } catch (error) {
     throw new Error(
       `invalid eval ingest manifest ${manifestPath}: ${messageOf(error)}`,
-      { cause: error },
-    );
-  }
-}
-
-function legacyToManifest(
-  legacy: LegacyEvalIngestManifest,
-  lang: EvalLang,
-): EvalIngestManifest {
-  return {
-    schemaVersion: 2,
-    datasetName: legacy.datasetName,
-    sourceId: legacy.sourceId,
-    lang,
-    updatedAt: new Date(0).toISOString(),
-    documents: legacy.documents,
-  };
-}
-
-async function readLegacyManifest(
-  manifestPath: string,
-): Promise<LegacyEvalIngestManifest | null> {
-  let content: string;
-  try {
-    content = await readFile(manifestPath, "utf8");
-  } catch (error) {
-    if (isNotFound(error)) {
-      return null;
-    }
-    throw error;
-  }
-  try {
-    return legacyManifestSchema.parse(JSON.parse(content));
-  } catch (error) {
-    throw new Error(
-      `invalid legacy eval ingest manifest ${manifestPath}: ${messageOf(error)}`,
       { cause: error },
     );
   }

@@ -58,7 +58,7 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
   assertPositiveInteger(maxToolCalls, "maxToolCalls");
 
   return {
-    ask: async (request) => {
+    ask: async (request, onSearch) => {
       validateRequest(request);
       const hitMap = new Map<string, SearchHit>();
       const rgHits = new Map<string, SearchHit>();
@@ -92,6 +92,14 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
         ...(request.aclTags === undefined ? {} : { aclTags: request.aclTags }),
         defaultTopK,
         onHits: (hits, mode) => {
+          onSearch?.({
+            mode,
+            hits: hits.map(({ chunkId, documentId, sourceId }) => ({
+              chunkId,
+              documentId,
+              sourceId,
+            })),
+          });
           for (const hit of hits) {
             hitMap.set(hit.chunkId, hit);
             if (mode === "rg") {

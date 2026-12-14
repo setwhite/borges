@@ -1,5 +1,6 @@
 export type {
   AgentSeam,
+  AgentSearch,
   AskRequest,
   AskResponse,
   Citation,

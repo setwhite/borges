@@ -57,8 +57,8 @@ async function main(): Promise<void> {
 
   const runtime = createAppRuntime();
   try {
-    await ensureEvalSources(runtime.database.db);
     const result = await runEval({
+      ensureSources: (langs) => ensureEvalSources(runtime.database.db, langs),
       ingestion: runtime.deps.ingestion,
       retrieval: runtime.deps.retrieval,
       ...(mode === "full" ? { agent: runtime.deps.agent } : {}),
@@ -77,6 +77,7 @@ async function main(): Promise<void> {
         lang,
         topK,
         sourceIds: result.sourceIds,
+        indexProfiles: result.indexProfiles,
         startedAt: result.startedAt,
         finishedAt: result.finishedAt,
         gitCommit: await gitCommit(repoRoot),
@@ -104,8 +105,11 @@ async function main(): Promise<void> {
   }
 }
 
-async function ensureEvalSources(db: DbClient): Promise<void> {
-  const values = (Object.keys(EVAL_SOURCE_IDS) as EvalLang[]).map((lang) => ({
+async function ensureEvalSources(
+  db: DbClient,
+  langs: EvalLang[],
+): Promise<void> {
+  const values = langs.map((lang) => ({
     id: EVAL_SOURCE_IDS[lang],
     name: EVAL_SOURCE_NAMES[lang],
     tenantId: "default",

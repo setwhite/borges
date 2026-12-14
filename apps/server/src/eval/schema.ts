@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const EVAL_SCHEMA_VERSION = 1;
-export const EVAL_REPORT_SCHEMA_VERSION = 2;
+export const EVAL_REPORT_SCHEMA_VERSION = 3;
 
 export const evalLangSchema = z.enum(["zh", "en"]);
 export const evalCategorySchema = z.enum([
@@ -200,6 +200,17 @@ export const evalRetrievalHitSchema = z.object({
   contentPrefix: z.string(),
 });
 
+const agentSearchSchema = z.object({
+  mode: evalModeSchema,
+  hits: z.array(
+    z.object({
+      chunkId: nonEmptyString,
+      documentId: nonEmptyString,
+      sourceId: nonEmptyString,
+    }),
+  ),
+});
+
 export const evalQuestionResultSchema = z.object({
   id: nonEmptyString,
   lang: evalLangSchema,
@@ -219,6 +230,7 @@ export const evalQuestionResultSchema = z.object({
       refused: z.boolean(),
       answer: z.string(),
       answerMatched: z.boolean(),
+      searches: z.array(agentSearchSchema),
       citationCount: z.number().int().nonnegative(),
       citationChunkIds: z.array(nonEmptyString),
       citationDocumentIds: z.array(nonEmptyString),
@@ -260,6 +272,7 @@ export const evalReportSchema = z.object({
     lang: evalLangFilterSchema,
     topK: z.number().int().positive(),
     sourceIds: z.array(nonEmptyString).min(1),
+    indexProfiles: z.record(nonEmptyString, sha256Schema),
     startedAt: z.string().datetime(),
     finishedAt: z.string().datetime(),
     durationMs: z.number().nonnegative(),

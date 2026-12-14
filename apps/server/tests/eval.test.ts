@@ -3,7 +3,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { AgentSeam, AskRequest, AskResponse } from "../src/agent/index.js";
+import type {
+  AgentSeam,
+  AgentSearch,
+  AskRequest,
+  AskResponse,
+} from "../src/agent/index.js";
 import {
   EVAL_MANIFEST_FILES,
   EVAL_SOURCE_IDS,
@@ -32,6 +37,7 @@ import type {
   DocumentView,
   IngestionJobView,
   IngestionSeam,
+  ListDocumentsInput,
   SourceView,
   SubmitDocumentInput,
 } from "../src/ingestion/index.js";
@@ -586,6 +592,7 @@ function makeResult(input: {
     refused: boolean;
     answerMatched: boolean;
     citationCount: number;
+    searches?: AgentSearch[];
     citationDocumentIds?: string[];
     citationMatchedExpected?: boolean;
     answer?: string;
@@ -628,6 +635,7 @@ function makeResult(input: {
               { length: agent.citationCount },
               (_, index) => `citation-${index}`,
             ),
+            searches: agent.searches ?? [],
             citationDocumentIds: agent.citationDocumentIds ?? [],
             citationMatchedExpected: agent.citationMatchedExpected ?? false,
             latencyMs: agent.latencyMs ?? 1,
@@ -855,6 +863,7 @@ describe("eval metrics", () => {
         lang: "all",
         topK: 5,
         sourceIds: ["eval-source"],
+        indexProfiles: { "eval-source": SHA_A },
         startedAt: "2024-01-01T00:00:00.000Z",
         finishedAt: "2024-01-01T00:00:02.500Z",
         gitCommit: "abc123",
@@ -865,7 +874,11 @@ describe("eval metrics", () => {
     });
 
     expect(evalReportSchema.safeParse(report).success).toBe(true);
-    expect(report.schemaVersion).toBe(2);
+    expect(report.schemaVersion).toBe(3);
+    expect(
+      evalReportSchema.safeParse({ ...report, schemaVersion: 2 }).success,
+    ).toBe(false);
+    expect(report.run.indexProfiles).toEqual({ "eval-source": SHA_A });
     expect(report.run.durationMs).toBe(2500);
     expect(report.run.models.embedding).toBe("bge-m3");
     expect(report.dataset.documentCount).toBe(2);
@@ -916,6 +929,7 @@ describe("eval metrics", () => {
         lang: "zh",
         topK: 5,
         sourceIds: ["eval-zh"],
+        indexProfiles: { "eval-zh": SHA_A },
         startedAt: "2024-01-01T00:00:00.000Z",
         finishedAt: "2024-01-01T00:00:01.000Z",
         gitCommit: null,
@@ -945,6 +959,18 @@ describe("eval metrics", () => {
             citationDocumentIds: ["doc-a"],
             citationMatchedExpected: true,
             answer: "SECRET_AGENT_ANSWER",
+            searches: [
+              {
+                mode: "rg",
+                hits: [
+                  {
+                    sourceId: "eval-source",
+                    documentId: "doc-a",
+                    chunkId: "SECRET_TOOL_CHUNK",
+                  },
+                ],
+              },
+            ],
           },
         }),
       ],
@@ -953,6 +979,7 @@ describe("eval metrics", () => {
         lang: "all",
         topK: 5,
         sourceIds: ["eval-source"],
+        indexProfiles: { "eval-source": SHA_A },
         startedAt: "2024-01-01T00:00:00.000Z",
         finishedAt: "2024-01-01T00:00:01.000Z",
         gitCommit: null,
@@ -969,6 +996,11 @@ describe("eval metrics", () => {
     expect(serialized).not.toContain("答案");
     expect(serialized).not.toContain("excerpt");
     expect(serialized).not.toContain("SECRET_AGENT_ANSWER");
+    expect(report.results[0]?.agent?.searches[0]?.hits[0]?.chunkId).toBe(
+      "SECRET_TOOL_CHUNK",
+    );
+    expect(serialized).not.toContain("SECRET_TOOL_CHUNK");
+    expect(sanitized.results[0]?.agent).not.toHaveProperty("searches");
     expect(sanitized.datasetSources).toEqual(report.datasetSources);
     expect(sanitized.licenses).toEqual([{ name: "unit", license: "MIT" }]);
     expect(sanitized.results[0]?.retrieval.hits[0]).toEqual({
@@ -986,6 +1018,7 @@ function agentState(input: {
   citationMatchedExpected?: boolean;
 }): EvalQuestionResult["agent"] {
   return {
+    searches: [],
     refused: input.refused,
     answer: input.refused ? "refused" : "answer",
     answerMatched: input.answerMatched,
@@ -1244,8 +1277,7 @@ class FakeIngestion implements IngestionSeam {
     return SHA_A;
   }
 
-  readonly documentIdsByTitle = new Map<string, string>();
-  readonly documentSourceIds = new Map<string, string>();
+  readonly documents = new Map<string, DocumentView>();
   readonly submitted: SubmitDocumentInput[] = [];
   readonly deleted: string[] = [];
   private nextId = 0;
@@ -1253,12 +1285,20 @@ class FakeIngestion implements IngestionSeam {
   async submitDocument(input: SubmitDocumentInput): Promise<IngestionJobView> {
     this.submitted.push(input);
     const title = input.title ?? path.basename(input.filePath);
-    let documentId = this.documentIdsByTitle.get(title);
-    if (!documentId) {
-      documentId = `document-${++this.nextId}`;
-      this.documentIdsByTitle.set(title, documentId);
-    }
-    this.documentSourceIds.set(title, input.sourceId);
+    const documentId = `document-${++this.nextId}`;
+    this.documents.set(title, {
+      documentId,
+      sourceId: input.sourceId,
+      title,
+      contentHash: createHash("sha256")
+        .update(await readFile(input.filePath))
+        .digest("hex"),
+      mediaType: "text/plain",
+      version: 1,
+      isActive: true,
+      parserEngine: "direct-text",
+      createdAt: new Date(0).toISOString(),
+    });
     return {
       jobId: `job-${this.nextId}`,
       documentId,
@@ -1275,10 +1315,9 @@ class FakeIngestion implements IngestionSeam {
 
   async deleteDocument(documentId: string): Promise<void> {
     this.deleted.push(documentId);
-    for (const [title, id] of this.documentIdsByTitle) {
-      if (id === documentId) {
-        this.documentIdsByTitle.delete(title);
-        this.documentSourceIds.delete(title);
+    for (const [title, document] of this.documents) {
+      if (document.documentId === documentId) {
+        this.documents.delete(title);
       }
     }
   }
@@ -1291,8 +1330,12 @@ class FakeIngestion implements IngestionSeam {
     throw new Error("FakeIngestion.createSource is not used");
   }
 
-  async listDocuments(): Promise<DocumentView[]> {
-    throw new Error("FakeIngestion.listDocuments is not used");
+  async listDocuments({
+    sourceId,
+  }: ListDocumentsInput): Promise<DocumentView[]> {
+    return [...this.documents.values()].filter(
+      (doc) => doc.sourceId === sourceId && doc.isActive,
+    );
   }
 }
 
@@ -1308,10 +1351,10 @@ class FakeRetrieval implements RetrievalSeam {
     this.calls.push(request);
     const sourceId = request.sourceIds[0];
     const titles = (this.titlesByQuery.get(request.query) ?? []).filter(
-      (title) => this.ingestion.documentSourceIds.get(title) === sourceId,
+      (title) => this.ingestion.documents.get(title)?.sourceId === sourceId,
     );
     return titles.map((title, index) => {
-      const documentId = this.ingestion.documentIdsByTitle.get(title);
+      const documentId = this.ingestion.documents.get(title)?.documentId;
       if (!documentId) {
         throw new Error(
           `fake retrieval does not know document title: ${title}`,
@@ -1332,25 +1375,44 @@ class FakeRetrieval implements RetrievalSeam {
 class FakeAgent implements AgentSeam {
   readonly calls: AskRequest[] = [];
 
-  constructor(private readonly responses: Map<string, AskResponse>) {}
+  constructor(
+    private readonly responses: Map<string, AskResponse>,
+    private readonly tools: RetrievalSeam,
+  ) {}
 
-  async ask(request: AskRequest): Promise<AskResponse> {
+  async ask(
+    request: AskRequest,
+    onSearch?: (search: AgentSearch) => void,
+  ): Promise<AskResponse> {
     this.calls.push(request);
     const response = this.responses.get(request.query);
     if (!response) {
       throw new Error(`fake agent has no response for query: ${request.query}`);
     }
+    const hits = await this.tools.search({ ...request, mode: "rg", topK: 5 });
+    onSearch?.({
+      mode: "rg",
+      hits: hits.map(({ chunkId, documentId, sourceId }) => ({
+        chunkId,
+        documentId,
+        sourceId,
+      })),
+    });
     return response;
   }
 }
 
-function answered(text: string, citationChunkIds: string[]): AskResponse {
+function answered(
+  text: string,
+  citationChunkIds: string[],
+  sourceId: string = RUNNER_SOURCE_IDS.zh,
+): AskResponse {
   return {
     answer: text,
     refused: false,
     citations: citationChunkIds.map((chunkId) => ({
       chunkId,
-      sourceId: RUNNER_SOURCE_IDS.zh,
+      sourceId,
       anchor: lineAnchor("citation"),
     })),
   };
@@ -1395,8 +1457,12 @@ function runnerSeams(options?: {
       ["q-refuse", refused()],
       ["q-out-answer", answered("42", ["chunk-noise-0"])],
       ["q-out-pass", refused()],
-      ["q-en", answered("English evidence", ["chunk-en-doc-0"])],
+      [
+        "q-en",
+        answered("English evidence", ["chunk-en-doc-0"], RUNNER_SOURCE_IDS.en),
+      ],
     ]),
+    retrieval,
   );
   return { ingestion, retrieval, agent };
 }
@@ -1443,6 +1509,10 @@ describe("eval runner", () => {
         deleted: 0,
       });
       expect(full.results).toHaveLength(7);
+      expect(full.indexProfiles).toEqual({
+        [RUNNER_SOURCE_IDS.zh]: SHA_A,
+        [RUNNER_SOURCE_IDS.en]: SHA_A,
+      });
       expect(full.sourceIds).toEqual([
         RUNNER_SOURCE_IDS.zh,
         RUNNER_SOURCE_IDS.en,
@@ -1557,9 +1627,9 @@ describe("eval runner", () => {
       expect(retrievalOnlyMetrics.outOfCorpusRefusalRate).toBeNull();
       expect(retrievalOnlyMetrics.inCorpusFalseRefusalRate).toBeNull();
 
-      const previousDocumentIds = [
-        ...ingestion.documentIdsByTitle.values(),
-      ].sort();
+      const previousDocumentIds = [...ingestion.documents.values()]
+        .map((doc) => doc.documentId)
+        .sort();
       const reingested = await runEval({
         ...common,
         ingestion,
@@ -1576,6 +1646,57 @@ describe("eval runner", () => {
       });
       expect([...ingestion.deleted].sort()).toEqual(previousDocumentIds);
       expect(ingestion.submitted).toHaveLength(12);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("refreshes changed IDs and only submits missing or changed content", async () => {
+    const fixture = await createRunnerFixture();
+    try {
+      const { ingestion, retrieval } = runnerSeams();
+      const options = {
+        ingestion,
+        retrieval,
+        datasetDir: fixture.dir,
+        sourceIds: RUNNER_SOURCE_IDS,
+        topK: 5,
+        mode: "retrieval-only" as const,
+        lang: "zh" as const,
+      };
+      await runEval(options);
+      const replaced = ingestion.documents.get("zh-pass");
+      const changed = ingestion.documents.get("zh-agent");
+      if (!replaced || !changed) {
+        throw new Error("missing fixture documents");
+      }
+      replaced.documentId = "restored-id";
+      changed.contentHash = SHA_A;
+      ingestion.documents.delete("noise");
+
+      const run = await runEval(options);
+      expect(run.ingest).toEqual({
+        documents: 5,
+        submitted: 2,
+        reused: 3,
+        deleted: 0,
+      });
+      expect(ingestion.submitted.slice(5).map((doc) => doc.title)).toEqual([
+        "noise",
+        "zh-agent",
+      ]);
+      expect(ingestion.deleted).toEqual([]);
+      expect(run.results.find((q) => q.id === "q-pass")?.attribution).toBe(
+        "pass",
+      );
+      const manifest = await readManifest(fixture.dir, "zh");
+      for (const entry of manifest.documents) {
+        expect(ingestion.documents.get(entry.title)).toMatchObject({
+          documentId: entry.documentId,
+          contentHash: entry.sha256,
+        });
+      }
+      expect((await runEval(options)).ingest.reused).toBe(5);
     } finally {
       await fixture.cleanup();
     }
@@ -1657,7 +1778,7 @@ describe("eval runner", () => {
         ),
       ).toEqual(["en-doc"]);
 
-      const enDocumentId = ingestion.documentIdsByTitle.get("en-doc");
+      const enDocumentId = ingestion.documents.get("en-doc")?.documentId;
       const deletedBefore = ingestion.deleted.length;
       const reingestedEn = await runEval({
         ...common,
@@ -1679,21 +1800,151 @@ describe("eval runner", () => {
     }
   });
 
-  it("prunes stale documents from a legacy manifest", async () => {
+  it("preflights all profiles before source creation or reingesting either language", async () => {
     const fixture = await createRunnerFixture();
     try {
       const { ingestion, retrieval } = runnerSeams();
+      const options = {
+        ingestion,
+        retrieval,
+        datasetDir: fixture.dir,
+        sourceIds: RUNNER_SOURCE_IDS,
+        topK: 5,
+        mode: "retrieval-only" as const,
+      };
+      await runEval(options);
+      const zhManifest = path.join(fixture.dir, EVAL_MANIFEST_FILES.zh);
+      const before = await readFile(zhManifest, "utf8");
+      const submitted = ingestion.submitted.length;
+      let initialized = false;
+      ingestion.checkIndexProfile = async (sourceId) => {
+        if (sourceId === RUNNER_SOURCE_IDS.en)
+          throw new Error("index_profile_mismatch");
+        return SHA_A;
+      };
+      await expect(
+        runEval({
+          ...options,
+          reingest: true,
+          ensureSources: async () => {
+            initialized = true;
+          },
+        }),
+      ).rejects.toThrow("index_profile_mismatch");
+      expect(initialized).toBe(false);
+      expect(ingestion.deleted).toEqual([]);
+      expect(ingestion.submitted).toHaveLength(submitted);
+      expect(await readFile(zhManifest, "utf8")).toBe(before);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("checks the profile again before reusing or deleting IDs listed after preflight", async () => {
+    const fixture = await createRunnerFixture();
+    try {
+      const { ingestion, retrieval } = runnerSeams();
+      const options = {
+        ingestion,
+        retrieval,
+        datasetDir: fixture.dir,
+        sourceIds: RUNNER_SOURCE_IDS,
+        topK: 5,
+        mode: "retrieval-only" as const,
+        lang: "zh" as const,
+      };
+      await runEval(options);
+      const before = ingestion.submitted.length;
+      await expect(
+        runEval({
+          ...options,
+          reingest: true,
+          ensureSources: async () => {
+            ingestion.checkIndexProfile = async () => SHA_B;
+          },
+        }),
+      ).rejects.toThrow("index profile changed after preflight");
+      expect(ingestion.deleted).toEqual([]);
+      expect(ingestion.submitted).toHaveLength(before);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it.each([1, 2, 3])(
+    "does not trust stale v%i manifest profiles for deletion",
+    async (schemaVersion) => {
+      const fixture = await createRunnerFixture();
+      try {
+        const { ingestion, retrieval } = runnerSeams();
+        const file =
+          schemaVersion === 1 ? "ingest-manifest.json" : EVAL_MANIFEST_FILES.zh;
+        const stale = JSON.stringify({
+          schemaVersion,
+          ...(schemaVersion === 3 ? { indexProfile: SHA_B } : {}),
+          lang: "zh",
+          updatedAt: new Date(0).toISOString(),
+          sourceId: RUNNER_SOURCE_IDS.zh,
+          datasetName: fixture.dataset.name,
+          documents: [],
+        });
+        await writeFile(path.join(fixture.dir, file), stale);
+        await expect(
+          runEval({
+            ingestion,
+            retrieval,
+            datasetDir: fixture.dir,
+            sourceIds: RUNNER_SOURCE_IDS,
+            mode: "retrieval-only",
+            topK: 5,
+            reingest: true,
+          }),
+        ).rejects.toThrow(/index profile/);
+        expect(ingestion.deleted).toEqual([]);
+        expect(ingestion.submitted).toEqual([]);
+        expect(await readFile(path.join(fixture.dir, file), "utf8")).toBe(
+          stale,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it("prunes stale documents only from a verified index manifest", async () => {
+    const fixture = await createRunnerFixture();
+    try {
+      const { ingestion, retrieval } = runnerSeams();
+      ingestion.documents.set("stale-document", {
+        title: "stale-document",
+        sourceId: RUNNER_SOURCE_IDS.zh,
+        contentHash: SHA_A,
+        documentId: "stale-document-id",
+        mediaType: "text/plain",
+        version: 1,
+        isActive: true,
+        parserEngine: "direct-text",
+        createdAt: new Date(0).toISOString(),
+      });
       await writeFile(
-        path.join(fixture.dir, "ingest-manifest.json"),
+        path.join(fixture.dir, EVAL_MANIFEST_FILES.zh),
         JSON.stringify({
-          schemaVersion: 1,
+          schemaVersion: 3,
+          indexProfile: SHA_A,
+          lang: "zh",
+          updatedAt: new Date(0).toISOString(),
           datasetName: "runner-unit",
           sourceId: RUNNER_SOURCE_IDS.zh,
           documents: [
             {
               title: "stale-document",
-              sha256: "a".repeat(64),
+              sha256: SHA_A,
               documentId: "stale-document-id",
+            },
+            {
+              title: "missing-document",
+              sha256: SHA_B,
+              documentId: "unverified-id",
             },
           ],
         }),
@@ -1726,12 +1977,89 @@ describe("eval runner", () => {
     }
   });
 
+  it("keeps full attribution and citation scores stable when only baseline retrieval changes", async () => {
+    const fixture = await createRunnerFixture();
+    try {
+      const seams = runnerSeams();
+      const options = {
+        ...seams,
+        datasetDir: fixture.dir,
+        sourceIds: RUNNER_SOURCE_IDS,
+        topK: 1,
+        mode: "full" as const,
+        now: () => 0,
+      };
+      const baseline = await runEval(options);
+      const empty = await runEval({
+        ...options,
+        retrieval: { search: async () => [] },
+      });
+      const before = computeEvalMetrics(baseline.results);
+      const after = computeEvalMetrics(empty.results);
+      expect(before.recallAtK).toBe(0.8);
+      expect(after.recallAtK).toBe(0);
+      expect(after.citationHitRate).toBe(0.6);
+      expect(after.attributions).toEqual(before.attributions);
+      expect(empty.results.map(({ agent }) => agent)).toEqual(
+        baseline.results.map(({ agent }) => agent),
+      );
+      const doc = seams.ingestion.documents.get("zh-pass");
+      expect(empty.results[0]).toMatchObject({
+        attribution: "pass",
+        agent: {
+          searches: [
+            {
+              mode: "rg",
+              hits: [
+                { chunkId: "chunk-zh-pass-0", documentId: doc?.documentId },
+              ],
+            },
+          ],
+          citationDocumentIds: [doc?.documentId],
+        },
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("rejects a citation seen only in the baseline, even for a document seen by the agent", async () => {
+    const fixture = await createRunnerFixture();
+    try {
+      const { ingestion, agent } = runnerSeams({
+        qPassHits: ["noise", "zh-pass"],
+      });
+      const run = await runEval({
+        datasetDir: fixture.dir,
+        sourceIds: RUNNER_SOURCE_IDS,
+        topK: 5,
+        mode: "full",
+        ingestion,
+        retrieval: new FakeRetrieval(
+          new Map([["q-pass", ["zh-pass"]]]),
+          ingestion,
+        ),
+        agent,
+      });
+      expect(run.results[0]).toMatchObject({
+        attribution: "agent_citation_miss",
+        agent: {
+          citationChunkIds: ["chunk-zh-pass-0"],
+          citationDocumentIds: [],
+          citationMatchedExpected: false,
+        },
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it("requires citations to point at an expected document", async () => {
     const fixture = await createRunnerFixture();
     try {
       const { ingestion, retrieval, agent } = runnerSeams({
         qPassHits: ["zh-pass", "noise"],
-        qPassCitations: ["chunk-noise-0"],
+        qPassCitations: ["chunk-noise-1"],
       });
       const run = await runEval({
         datasetDir: fixture.dir,
