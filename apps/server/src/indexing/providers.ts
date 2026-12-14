@@ -1,8 +1,13 @@
 import { z } from "zod";
 
-export const EMBEDDING_DIMENSIONS = 1536;
+import {
+  EMBEDDING_DIMENSIONS,
+  type EmbeddingIdentity,
+  embeddingIdentity,
+} from "../contracts/index-profile.js";
 
 export interface EmbeddingProvider {
+  readonly identity: EmbeddingIdentity;
   embed(texts: string[]): Promise<number[][]>;
 }
 
@@ -32,6 +37,7 @@ export interface HyperedgeExtractor {
 }
 
 export interface OpenAiEmbeddingConfig {
+  revision?: string | undefined;
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -101,6 +107,7 @@ const EXTRACTION_SYSTEM_PROMPT = [
 export function createOpenAiEmbeddingProvider(
   config: OpenAiEmbeddingConfig,
 ): EmbeddingProvider {
+  const identity = embeddingIdentity(config);
   const endpoint = `${trimTrailingSlash(config.baseUrl)}/embeddings`;
   const timeoutMs = config.timeoutMs ?? 30_000;
   const fetchImpl = config.fetchImpl ?? fetch;
@@ -112,7 +119,7 @@ export function createOpenAiEmbeddingProvider(
         authorization: `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
-        model: config.model,
+        model: identity.model,
         input: texts,
         dimensions: EMBEDDING_DIMENSIONS,
       }),
@@ -153,6 +160,7 @@ export function createOpenAiEmbeddingProvider(
       });
   };
   return {
+    identity,
     embed: async (texts) => {
       const vectors: number[][] = [];
       for (
@@ -237,6 +245,7 @@ export function createDefaultEmbeddingProvider(
     baseUrl,
     apiKey,
     model,
+    revision: env.EMBEDDING_REVISION,
     timeoutMs: timeoutFromEnv(env.EMBEDDING_TIMEOUT_MS, 30_000),
   });
 }

@@ -1,6 +1,9 @@
+import type { IndexProfileErrorCode } from "../contracts/index-profile.js";
+
 export type RetrievalMode = "hybrid" | "hyperedge" | "rg";
 
 export type RetrievalErrorCode =
+  | IndexProfileErrorCode
   | "invalid_request"
   | "embedding_failed"
   | "bm25_failed"

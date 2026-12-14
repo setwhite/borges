@@ -12,6 +12,10 @@ import {
   vector,
 } from "drizzle-orm/pg-core";
 import type { Anchor } from "../contracts/evidence-ir.js";
+import {
+  EMBEDDING_DIMENSIONS,
+  type IndexProfile,
+} from "../contracts/index-profile.js";
 
 export const ingestionJobStatusEnum = pgEnum("ingestion_job_status", [
   "PENDING",
@@ -27,6 +31,7 @@ export const sources = pgTable("sources", {
   acl: text("acl").array().notNull().default(sql`ARRAY[]::text[]`),
   name: text("name").notNull(),
   extractHyperedge: boolean("extract_hyperedge").notNull().default(false),
+  indexProfile: jsonb("index_profile").$type<IndexProfile>(),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -89,7 +94,7 @@ export const chunks = pgTable("chunks", {
   contextHeader: text("context_header").notNull().default(""),
   searchText: text("search_text").notNull(),
   anchor: jsonb("anchor").$type<Anchor>().notNull(),
-  embedding: vector("embedding", { dimensions: 1536 }),
+  embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -110,7 +115,7 @@ export const events = pgTable("events", {
   tenantId: text("tenant_id").notNull().default("default"),
   acl: text("acl").array().notNull().default(sql`ARRAY[]::text[]`),
   summary: text("summary").notNull(),
-  embedding: vector("embedding", { dimensions: 1536 }),
+  embedding: vector("embedding", { dimensions: EMBEDDING_DIMENSIONS }),
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true })
     .notNull()

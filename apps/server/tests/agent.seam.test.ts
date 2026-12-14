@@ -18,6 +18,7 @@ import {
   createDefaultAgentService,
   createOpenAiCompatibleRuntime,
 } from "../src/agent/index.js";
+import { embeddingIdentity } from "../src/contracts/index-profile.js";
 import {
   EMBEDDING_DIMENSIONS,
   type EmbeddingProvider,
@@ -64,6 +65,10 @@ let mirrorRoot: string;
 const createdSourceIds: string[] = [];
 
 class TokenEmbeddingProvider implements EmbeddingProvider {
+  readonly identity = embeddingIdentity({
+    baseUrl: "https://test.invalid",
+    model: "token",
+  });
   async embed(texts: string[]): Promise<number[][]> {
     return texts.map(tokenVector);
   }
@@ -278,6 +283,34 @@ describe("AgentSeam", () => {
         anchor: EXPECTED_ANCHOR,
       },
     ]);
+  });
+
+  it("propagates an index conflict instead of converting the tool error to a refusal", async () => {
+    const error = new RetrievalError(
+      "index_profile_mismatch",
+      "hybrid",
+      "rebuild",
+    );
+    const { agent } = createScriptedAgent(
+      {
+        search: async () => {
+          throw error;
+        },
+      },
+      [
+        fauxAssistantMessage(
+          fauxToolCall("search_hybrid", { query: AGENT_TOKEN }),
+        ),
+        finalAnswer({
+          answer: "no evidence",
+          refused: true,
+          citationChunkIds: [],
+        }),
+      ],
+    );
+    await expect(
+      agent.ask({ query: "retry?", sourceIds: [randomUUID()] }),
+    ).rejects.toBe(error);
   });
 
   it("refuses and drops citations when the model cites a chunk outside the tool results", async () => {

@@ -22,6 +22,33 @@ function embeddingResponse(dimensions: number): Response {
 }
 
 describe("createOpenAiEmbeddingProvider", () => {
+  it("identifies the deployment without retaining credentials or transport options", () => {
+    const base = {
+      baseUrl: "https://embedding.example/v1/",
+      apiKey: "secret",
+      model: "demo",
+    };
+    const identity = createOpenAiEmbeddingProvider(base).identity;
+    const rotated = createOpenAiEmbeddingProvider({
+      ...base,
+      baseUrl: "https://user:secret@EMBEDDING.example/v1?key=secret#secret",
+      apiKey: "rotated",
+      timeoutMs: 500,
+    });
+    expect(rotated.identity).toEqual(identity);
+    expect(JSON.stringify(identity)).not.toContain("secret");
+    expect(JSON.stringify(identity)).not.toContain("embedding.example");
+    expect(
+      createOpenAiEmbeddingProvider({
+        ...base,
+        baseUrl: "https://other.example/v1",
+      }).identity,
+    ).not.toEqual(identity);
+    expect(
+      createOpenAiEmbeddingProvider({ ...base, revision: "2" }).identity,
+    ).not.toEqual(identity);
+  });
+
   it("returns vectors when the API responds with 1536 dimensions", async () => {
     const requests: { url: string; body: unknown }[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {

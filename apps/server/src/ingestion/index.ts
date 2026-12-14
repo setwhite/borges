@@ -5,6 +5,12 @@ import { type SQL, type SQLWrapper, and, eq, inArray, sql } from "drizzle-orm";
 import type { EvidenceIR } from "../contracts/evidence-ir.js";
 import { isUuid } from "../contracts/ids.js";
 import {
+  type IndexProfile,
+  IndexProfileError,
+  profileFingerprint,
+  requireCompatibleIndex,
+} from "../contracts/index-profile.js";
+import {
   type DocumentIndexer,
   type PreparedIndex,
   createDefaultDocumentIndexer,
@@ -101,6 +107,7 @@ export interface SourceView {
 }
 
 export interface IngestionSeam {
+  checkIndexProfile(sourceId: string): Promise<string>;
   submitDocument(input: SubmitDocumentInput): Promise<IngestionJobView>;
   getJob(jobId: string): Promise<IngestionJobView | null>;
   deleteDocument(documentId: string): Promise<void>;
@@ -148,19 +155,20 @@ export function createIngestionService(
   const indexer = dependencies.indexer ?? createLazyDocumentIndexer(env);
   const mirrorRoot = dependencies.mirrorRoot ?? defaultMirrorRoot(env);
 
+  async function checkIndexProfile(sourceId: string): Promise<string> {
+    requireUuid(sourceId, "sourceId");
+    const source = await readSource(db, sourceId);
+    // Eval preflights all languages before it creates missing sources.
+    const profile = indexer.profile(source?.extractHyperedge ?? false);
+    if (source) checkSourceProfile(source, profile);
+    return profileFingerprint(profile);
+  }
+
   async function submitDocument(
     input: SubmitDocumentInput,
   ): Promise<IngestionJobView> {
     requireUuid(input.sourceId, "sourceId");
-    const [source] = await db
-      .select({
-        tenantId: sources.tenantId,
-        acl: sources.acl,
-        extractHyperedge: sources.extractHyperedge,
-      })
-      .from(sources)
-      .where(eq(sources.id, input.sourceId))
-      .limit(1);
+    const source = await readSource(db, input.sourceId);
     if (!source) {
       throw new IngestionError(
         "source_not_found",
@@ -187,12 +195,14 @@ export function createIngestionService(
     let persisted: PersistVersionResult | null = null;
     try {
       await setJobStatus(db, jobId, "PARSING");
+      const profile = indexer.profile(source.extractHyperedge);
+      checkSourceProfile(source, profile);
       const contentHash = await sha256File(input.filePath);
-      const reusableDocumentId = await findActiveDocumentByHash(
-        db,
-        input.sourceId,
-        contentHash,
-      );
+      // An unbound source can acquire a different profile during hashing.
+      const reusableDocumentId =
+        source.indexProfile === null
+          ? null
+          : await findActiveDocumentByHash(db, input.sourceId, contentHash);
       if (reusableDocumentId) {
         await markJobReady(db, jobId, reusableDocumentId);
         return await requireJob(jobId);
@@ -239,6 +249,7 @@ export function createIngestionService(
         contentHash,
         mediaType: evidence.documentMeta.mediaType,
         parserEngine: evidence.documentMeta.parserEngine,
+        profile,
         prepared,
       });
       if (mirrorText !== null) {
@@ -460,12 +471,23 @@ export function createIngestionService(
     contentHash: string;
     mediaType: string;
     parserEngine: string;
+    profile: IndexProfile;
     prepared: PreparedIndex;
   }): Promise<PersistVersionResult> {
     return await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`select id from sources where id = ${input.sourceId} for update`,
-      );
+      const source = await readSource(tx, input.sourceId, true);
+      if (!source)
+        throw new IngestionFailure(
+          "source_not_found",
+          "source no longer exists",
+        );
+      checkSourceProfile(source, input.profile);
+      if (source.indexProfile === null) {
+        await tx
+          .update(sources)
+          .set({ indexProfile: input.profile })
+          .where(eq(sources.id, input.sourceId));
+      }
       const concurrentDocumentId = await findActiveDocumentByHash(
         tx,
         input.sourceId,
@@ -555,6 +577,7 @@ export function createIngestionService(
   }
 
   return {
+    checkIndexProfile,
     submitDocument,
     getJob,
     deleteDocument,
@@ -562,6 +585,33 @@ export function createIngestionService(
     createSource,
     listDocuments,
   };
+}
+
+async function readSource(db: QueryExecutor, sourceId: string, lock = false) {
+  const query = db
+    .select({
+      tenantId: sources.tenantId,
+      acl: sources.acl,
+      extractHyperedge: sources.extractHyperedge,
+      indexProfile: sources.indexProfile,
+      hasDocuments: sql<boolean>`exists (select 1 from documents d where d.source_id = ${sourceId}::uuid)`,
+    })
+    .from(sources)
+    .where(eq(sources.id, sourceId));
+  const [source] = await (lock ? query.for("update") : query);
+  return source;
+}
+
+function checkSourceProfile(
+  source: NonNullable<Awaited<ReturnType<typeof readSource>>>,
+  profile: IndexProfile,
+): void {
+  if (source.extractHyperedge !== profile.extractHyperedge) {
+    throw new IndexProfileError("index_profile_mismatch");
+  }
+  if (source.indexProfile !== null || source.hasDocuments) {
+    requireCompatibleIndex(source.indexProfile, profile);
+  }
 }
 
 function requireUuid(value: string, field: string): void {
@@ -723,6 +773,7 @@ function createLazyDocumentIndexer(env: NodeJS.ProcessEnv): DocumentIndexer {
     return indexer;
   };
   return {
+    profile: (extractHyperedge) => resolve().profile(extractHyperedge),
     prepare: (input) => resolve().prepare(input),
     persist: (tx, input) => resolve().persist(tx, input),
   };

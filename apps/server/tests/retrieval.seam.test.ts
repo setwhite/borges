@@ -5,6 +5,7 @@ import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { EvidenceIR } from "../src/contracts/evidence-ir.js";
+import { embeddingIdentity } from "../src/contracts/index-profile.js";
 import {
   EMBEDDING_DIMENSIONS,
   type EmbeddingProvider,
@@ -68,6 +69,10 @@ let mirrorRoot: string;
 const createdSourceIds: string[] = [];
 
 class TokenEmbeddingProvider implements EmbeddingProvider {
+  readonly identity = embeddingIdentity({
+    baseUrl: "https://test.invalid",
+    model: "token",
+  });
   failure: Error | null = null;
   calls = 0;
 

@@ -109,6 +109,7 @@ const injected: Partial<Record<InjectedOperation, unknown>> = {};
 
 const deps: InterfaceDependencies = {
   ingestion: {
+    checkIndexProfile: async () => "a".repeat(64),
     listSources: async () => [sourceFixture],
     submitDocument: async () => {
       throwInjected("submitDocument");
@@ -601,6 +602,13 @@ describe("CLI domain error exit codes", () => {
       retryable: false,
       argv: searchArgv,
       inject: retrievalFailure("rg_sandbox_escape", "rg"),
+    },
+    {
+      code: "index_profile_unknown",
+      exit: 5,
+      retryable: false,
+      argv: searchArgv,
+      inject: retrievalFailure("index_profile_unknown", "hybrid"),
     },
     {
       code: "embedding_failed",

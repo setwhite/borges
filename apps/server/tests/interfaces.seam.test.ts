@@ -110,6 +110,7 @@ let ingestionError: unknown = null;
 
 const deps: InterfaceDependencies = {
   ingestion: {
+    checkIndexProfile: async () => "a".repeat(64),
     listSources: async (filter) => {
       calls.sourceFilters.push(filter);
       if (ingestionError) {
@@ -346,6 +347,26 @@ describe("InterfaceSeam HTTP", () => {
     expect(rejected.statusCode).toBe(400);
     expect(errorOf(rejected).code).toBe("invalid_request");
     expect(calls.searches).toEqual([]);
+  });
+
+  it("reports incompatible indexes as conflicts rather than upstream errors", async () => {
+    retrievalError = new RetrievalError(
+      "index_profile_mismatch",
+      "hybrid",
+      "rebuild",
+    );
+    const response = await app.inject({
+      method: "POST",
+      url: "/search",
+      payload: {
+        query: "test",
+        sourceIds: [SOURCE_ID],
+        mode: "hybrid",
+        topK: 5,
+      },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(errorOf(response).code).toBe("index_profile_mismatch");
   });
 
   it("rejects an invalid search body with a structured 400", async () => {

@@ -6,6 +6,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import type { EvidenceIR } from "../src/contracts/evidence-ir.js";
+import { embeddingIdentity } from "../src/contracts/index-profile.js";
 import {
   type DocumentIndexer,
   type EmbeddingProvider,
@@ -46,6 +47,14 @@ const createdSourceIds: string[] = [];
 const createdDirectories: string[] = [];
 
 class CountingEmbeddingProvider implements EmbeddingProvider {
+  readonly identity;
+  constructor(model = "counting", revision = "1") {
+    this.identity = embeddingIdentity({
+      baseUrl: "https://test.invalid",
+      model,
+      revision,
+    });
+  }
   calls = 0;
   texts: string[] = [];
 
@@ -315,6 +324,198 @@ describe("IngestionSeam", () => {
     ).toBeNull();
   });
 
+  it("checks the profile before hash reuse or appending new content", async () => {
+    const sourceId = await createSource();
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(directory, "profile.md", "marker");
+    const original = createService();
+    const first = await original.submitDocument({ sourceId, filePath });
+    requireDocumentId(first.documentId);
+
+    const changed = new CountingEmbeddingProvider("other");
+    const revised = new CountingEmbeddingProvider("counting", "2");
+    const changedChunks = createDocumentIndexer({
+      embeddingProvider: new CountingEmbeddingProvider(),
+      chunker: { maxChars: 601 },
+    });
+    for (const service of [
+      createService({ embedding: changed }),
+      createService({ embedding: revised }),
+      createService({ indexer: changedChunks }),
+    ]) {
+      await expect(service.checkIndexProfile(sourceId)).rejects.toMatchObject({
+        code: "index_profile_mismatch",
+      });
+      expect(
+        await service.submitDocument({ sourceId, filePath }),
+      ).toMatchObject({
+        status: "FAILED",
+        errorCode: "index_profile_mismatch",
+        documentId: null,
+      });
+    }
+    await writeFile(filePath, "updated");
+    const next = createService({ embedding: changed });
+    expect(await next.submitDocument({ sourceId, filePath })).toMatchObject({
+      errorCode: "index_profile_mismatch",
+    });
+    expect(changed.calls + revised.calls).toBe(0);
+    expect(await original.listDocuments({ sourceId })).toMatchObject([
+      { documentId: first.documentId },
+    ]);
+    await original.deleteDocument(first.documentId);
+    await expect(next.checkIndexProfile(sourceId)).rejects.toMatchObject({
+      code: "index_profile_mismatch",
+    });
+  });
+
+  it("rechecks the winning first writer's profile under lock even when the hash is identical", async () => {
+    const sourceId = await createSource();
+    const filePath = await writeCaseFile(
+      await createCaseDirectory(),
+      "race.md",
+      "first writer",
+    );
+    const winner = createService();
+    const slow = new CountingEmbeddingProvider("slow");
+    const loser = createService({
+      embedding: {
+        identity: slow.identity,
+        embed: async (texts) => {
+          const first = await winner.submitDocument({ sourceId, filePath });
+          expect(first.status).toBe("READY");
+          return slow.embed(texts);
+        },
+      },
+    });
+    const job = await loser.submitDocument({ sourceId, filePath });
+    expect(job).toMatchObject({
+      status: "FAILED",
+      errorCode: "index_profile_mismatch",
+    });
+    expect(
+      await winner.listDocuments({ sourceId, includeInactive: true }),
+    ).toHaveLength(1);
+    expect((await winner.submitDocument({ sourceId, filePath })).status).toBe(
+      "READY",
+    );
+  });
+
+  it("rolls back the first profile binding when index persistence fails", async () => {
+    const sourceId = await createSource();
+    const filePath = await writeCaseFile(
+      await createCaseDirectory(),
+      "rollback.md",
+      "rollback",
+    );
+    const failed = createService({
+      indexer: {
+        ...createDocumentIndexer({
+          embeddingProvider: new CountingEmbeddingProvider(),
+        }),
+        persist: async () => {
+          throw new Error("persist failed");
+        },
+      },
+    });
+    expect((await failed.submitDocument({ sourceId, filePath })).status).toBe(
+      "FAILED",
+    );
+    const replacement = createService({
+      embedding: new CountingEmbeddingProvider("replacement"),
+    });
+    expect(
+      (await replacement.submitDocument({ sourceId, filePath })).status,
+    ).toBe("READY");
+  });
+
+  it("rejects incompatible visible sources as a group without embedding or blocking rg", async () => {
+    const a = await createSource();
+    const b = await createSource();
+    const filePath = await writeCaseFile(
+      await createCaseDirectory(),
+      "mixed.md",
+      "marker",
+    );
+    const service = createService();
+    expect(
+      (await service.submitDocument({ sourceId: a, filePath })).status,
+    ).toBe("READY");
+    const other = createService({
+      embedding: new CountingEmbeddingProvider("other"),
+    });
+    expect(
+      (
+        await other.submitDocument({
+          sourceId: b,
+          filePath,
+          aclTags: ["private"],
+        })
+      ).status,
+    ).toBe("READY");
+    const provider = new CountingEmbeddingProvider();
+    const retrieval = createRetrieval(provider);
+    const request = {
+      sourceIds: [a, b],
+      query: "marker",
+      topK: 5,
+      aclTags: ["private"],
+    };
+    for (const mode of ["hybrid", "hyperedge"] as const) {
+      await expect(
+        retrieval.search({ ...request, mode }),
+      ).rejects.toMatchObject({ code: "index_profile_mismatch", mode });
+    }
+    expect(await retrieval.search({ ...request, mode: "rg" })).toHaveLength(2);
+    expect(provider.calls).toBe(0);
+    expect(
+      await retrieval.search({ ...request, aclTags: [], mode: "hybrid" }),
+    ).toMatchObject([{ sourceId: a }]);
+  });
+
+  it("does not infer a profile for legacy or malformed indexes", async () => {
+    const sourceId = await createSource();
+    const filePath = await writeCaseFile(
+      await createCaseDirectory(),
+      "legacy.md",
+      "marker",
+    );
+    const service = createService();
+    expect((await service.submitDocument({ sourceId, filePath })).status).toBe(
+      "READY",
+    );
+    const provider = new CountingEmbeddingProvider();
+    const retrieval = createRetrieval(provider);
+    for (const indexProfile of [null, sql`'{"version":99}'::jsonb`]) {
+      await db
+        .update(sources)
+        .set({ indexProfile })
+        .where(eq(sources.id, sourceId));
+      expect(
+        await service.submitDocument({ sourceId, filePath }),
+      ).toMatchObject({ status: "FAILED", errorCode: "index_profile_unknown" });
+      for (const mode of ["hybrid", "hyperedge"] as const) {
+        await expect(
+          retrieval.search({
+            sourceIds: [sourceId],
+            query: "marker",
+            mode,
+            topK: 5,
+          }),
+        ).rejects.toMatchObject({ code: "index_profile_unknown" });
+      }
+    }
+    expect(provider.calls).toBe(0);
+    expect(
+      await retrieval.search({
+        sourceIds: [sourceId],
+        query: "marker",
+        mode: "rg",
+        topK: 5,
+      }),
+    ).toHaveLength(1);
+  });
+
   it("reuses the active document when the same content is submitted twice", async () => {
     const sourceId = await createSource(false);
     const directory = await createCaseDirectory();
@@ -503,6 +704,7 @@ describe("IngestionSeam", () => {
     await writeFile(filePath, v2Content, "utf8");
     const failingService = createService({
       indexer: {
+        profile: baseIndexer.profile,
         prepare: (input) => baseIndexer.prepare(input),
         persist: async () => {
           throw new Error("stub persist failure");

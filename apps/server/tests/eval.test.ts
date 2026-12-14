@@ -1240,6 +1240,10 @@ function lineAnchor(filePath: string): SearchHit["anchor"] {
 }
 
 class FakeIngestion implements IngestionSeam {
+  async checkIndexProfile(_sourceId: string): Promise<string> {
+    return SHA_A;
+  }
+
   readonly documentIdsByTitle = new Map<string, string>();
   readonly documentSourceIds = new Map<string, string>();
   readonly submitted: SubmitDocumentInput[] = [];

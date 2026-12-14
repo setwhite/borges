@@ -8,6 +8,7 @@ import { isUuid } from "../contracts/ids.js";
 import {
   type RerankScore,
   type Reranker,
+  RetrievalError,
   type RetrievalSeam,
   type SearchHit,
   createDefaultReranker,
@@ -64,8 +65,26 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
       let semanticMaxScore = 0;
       let hasSemanticHit = false;
       let toolCallCount = 0;
+      let profileError: RetrievalError | undefined;
       const tools = createRetrievalTools({
-        retrieval: dependencies.retrieval,
+        retrieval: {
+          search: async (search) => {
+            try {
+              return await dependencies.retrieval.search(search);
+            } catch (error) {
+              // Pi normally turns tool exceptions into model-visible results.
+              if (
+                error instanceof RetrievalError &&
+                (error.code === "index_profile_unknown" ||
+                  error.code === "index_profile_mismatch")
+              ) {
+                profileError = error;
+                agent.abort();
+              }
+              throw error;
+            }
+          },
+        },
         sourceIds: request.sourceIds,
         ...(request.tenantId === undefined
           ? {}
@@ -104,6 +123,7 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
         content: request.query,
         timestamp: Date.now(),
       });
+      if (profileError) throw profileError;
       const message = lastAssistantMessage(agent.state.messages);
       if (!message) {
         throw new AgentError(

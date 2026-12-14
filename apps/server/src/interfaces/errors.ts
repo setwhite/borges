@@ -52,6 +52,9 @@ export function toInterfaceError(error: unknown): InterfaceErrorPayload {
 
 function retrievalStatus(code: RetrievalError["code"]): number {
   switch (code) {
+    case "index_profile_unknown":
+    case "index_profile_mismatch":
+      return 409;
     case "invalid_request":
     case "rg_invalid_pattern":
     case "rg_sandbox_escape":

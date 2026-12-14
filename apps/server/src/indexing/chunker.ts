@@ -16,7 +16,9 @@ export interface ChunkerOptions {
   maxChars: number;
 }
 
-const DEFAULT_MAX_CHARS = 1200;
+export const DEFAULT_MAX_CHARS = 1200;
+// Bump when chunk boundaries or context header construction change.
+export const CHUNKER_VERSION = 1;
 
 const FENCE_START = /^\s{0,3}(`{3,}|~{3,})/;
 const HEADING = /^(#{1,6})\s+(.+?)\s*#*\s*$/;

@@ -50,6 +50,8 @@ const EXIT_BY_CODE: Record<CliDomainErrorCode, CliExitCode> = {
   invalid_request: EXIT_CODES.invalidInput,
   rg_invalid_pattern: EXIT_CODES.invalidInput,
   rg_sandbox_escape: EXIT_CODES.invalidInput,
+  index_profile_unknown: EXIT_CODES.invalidInput,
+  index_profile_mismatch: EXIT_CODES.invalidInput,
   embedding_failed: EXIT_CODES.upstream,
   bm25_failed: EXIT_CODES.upstream,
   dense_failed: EXIT_CODES.upstream,
@@ -140,6 +142,9 @@ function hintFor(code: string, exitCode: CliExitCode): string | undefined {
     case "rg_timeout":
     case "rerank_timeout":
       return "Retry the same command; lower --top-k if it keeps timing out.";
+    case "index_profile_unknown":
+    case "index_profile_mismatch":
+      return "Check the embedding configuration or rebuild in a separate source.";
     case "model_config_invalid":
       return "Check the model configuration environment variables.";
     case "internal_error":

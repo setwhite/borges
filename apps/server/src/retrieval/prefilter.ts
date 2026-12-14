@@ -1,5 +1,9 @@
 import { type SQL, sql } from "drizzle-orm";
-import type { DbTransaction } from "../storage/db.js";
+import {
+  type EmbeddingIdentity,
+  requireCompatibleIndex,
+} from "../contracts/index-profile.js";
+import type { DbClient, DbTransaction } from "../storage/db.js";
 
 const DEFAULT_TENANT_ID = "default";
 
@@ -48,7 +52,7 @@ export function textList(values: readonly string[]): SQL {
 export function scopePredicate(
   alias: string,
   scope: SearchScope,
-  options: { isActive?: boolean } = {},
+  options: { isActive?: boolean; sourceIdColumn?: "id" | "source_id" } = {},
 ): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const activeOnly =
@@ -58,10 +62,31 @@ export function scopePredicate(
       sql`${column("tenant_id")} = ${scope.tenantId}`,
       ...activeOnly,
       sql`(${column("acl")} && ${textList(scope.aclTags)} or cardinality(${column("acl")}) = 0)`,
-      sql`${column("source_id")} = ANY(${uuidList(scope.sourceIds)})`,
+      sql`${column(options.sourceIdColumn ?? "source_id")} = ANY(${uuidList(scope.sourceIds)})`,
     ],
     sql` and `,
   );
+}
+
+export async function compatibleSources(
+  db: DbClient,
+  scope: SearchScope,
+  identity: EmbeddingIdentity,
+): Promise<string[]> {
+  // Freeze the participating IDs: a previously empty source could bind
+  // to a different model while we wait for the query embedding.
+  const { rows } = await db.execute<{ id: string; index_profile: unknown }>(sql`
+    select s.id, s.index_profile from sources s
+    where ${scopePredicate("s", scope, { isActive: false, sourceIdColumn: "id" })}
+      and exists (
+        select 1 from documents d
+        where d.source_id = s.id and ${scopePredicate("d", scope)}
+      )
+  `);
+  return rows.map((row) => {
+    requireCompatibleIndex(row.index_profile, identity);
+    return row.id;
+  });
 }
 
 export function candidatePoolSize(topK: number): number {

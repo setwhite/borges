@@ -28,7 +28,8 @@ export interface AppRuntime {
 }
 
 export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
-  const env = options.env ?? process.env;
+  // Lazy services must resolve the same model configuration throughout this runtime.
+  const env = { ...(options.env ?? process.env) };
   const database = createDatabase(env.DATABASE_URL);
   const logger = pino({ level: env.LOG_LEVEL ?? "info" }, pino.destination(2));
   const ingestion = memoize<IngestionSeam>(() =>

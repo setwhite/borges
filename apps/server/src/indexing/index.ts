@@ -1,7 +1,16 @@
 import type { Anchor, EvidenceIR } from "../contracts/evidence-ir.js";
+import {
+  type IndexProfile,
+  indexProfileSchema,
+} from "../contracts/index-profile.js";
 import type { DbTransaction } from "../storage/db.js";
 import { events, chunks, entities, eventEntities } from "../storage/schema.js";
-import { type ChunkerOptions, chunkEvidence } from "./chunker.js";
+import {
+  CHUNKER_VERSION,
+  type ChunkerOptions,
+  DEFAULT_MAX_CHARS,
+  chunkEvidence,
+} from "./chunker.js";
 import {
   type EmbeddingProvider,
   type HyperedgeExtractor,
@@ -58,6 +67,7 @@ export interface IndexingResult {
 }
 
 export interface DocumentIndexer {
+  profile(extractHyperedge: boolean): IndexProfile;
   prepare(input: PrepareIndexInput): Promise<PreparedIndex>;
   persist(tx: DbTransaction, input: PersistIndexInput): Promise<IndexingResult>;
 }
@@ -73,8 +83,18 @@ const EMBEDDING_BATCH_SIZE = 64;
 export function createDocumentIndexer(
   deps: IndexingDependencies,
 ): DocumentIndexer {
+  const maxChars = deps.chunker?.maxChars ?? DEFAULT_MAX_CHARS;
+  const resolved = { ...deps, chunker: { maxChars } };
   return {
-    prepare: (input) => prepareIndex(deps, input),
+    profile: (extractHyperedge) =>
+      indexProfileSchema.parse({
+        version: 1,
+        embedding: resolved.embeddingProvider.identity,
+        chunkerVersion: CHUNKER_VERSION,
+        maxChars,
+        extractHyperedge,
+      }),
+    prepare: (input) => prepareIndex(resolved, input),
     persist: (tx, input) => persistIndex(tx, input),
   };
 }
@@ -281,8 +301,8 @@ export {
   createDefaultEmbeddingProvider,
   createOpenAiEmbeddingProvider,
   createOpenAiHyperedgeExtractor,
-  EMBEDDING_DIMENSIONS,
 } from "./providers.js";
+export { EMBEDDING_DIMENSIONS } from "../contracts/index-profile.js";
 export type {
   EmbeddingProvider,
   ExtractedEntity,

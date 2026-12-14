@@ -1,4 +1,5 @@
 import { isUuid } from "../contracts/ids.js";
+import { IndexProfileError } from "../contracts/index-profile.js";
 import {
   EMBEDDING_DIMENSIONS,
   type EmbeddingProvider,
@@ -14,7 +15,7 @@ import {
 import type { SearchHit } from "./hit.js";
 import { hybridSearch } from "./hybrid.js";
 import { hyperedgeSearch } from "./hyperedge.js";
-import { resolveScope } from "./prefilter.js";
+import { compatibleSources, resolveScope } from "./prefilter.js";
 import { type Reranker, createDefaultReranker } from "./reranker.js";
 import { rgSearch } from "./rg.js";
 
@@ -66,6 +67,24 @@ export function createRetrievalService(
           rgPath,
           timeoutMs: rgTimeoutMs,
         });
+      }
+      try {
+        scope.sourceIds = await compatibleSources(
+          db,
+          scope,
+          dependencies.embeddingProvider.identity,
+        );
+      } catch (error) {
+        const fallback =
+          mode === "hybrid" ? "dense_failed" : "hyperedge_failed";
+        throw toRetrievalError(
+          error,
+          error instanceof IndexProfileError ? error.code : fallback,
+          mode,
+        );
+      }
+      if (scope.sourceIds.length === 0) {
+        return [];
       }
       const queryVector = await embedQuery(
         dependencies.embeddingProvider,
