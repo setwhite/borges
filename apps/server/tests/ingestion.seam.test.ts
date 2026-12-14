@@ -20,6 +20,7 @@ import {
   type ParserWorker,
   createIngestionService,
 } from "../src/ingestion/index.js";
+import { createRetrievalService } from "../src/retrieval/index.js";
 import {
   type Database,
   type DbClient,
@@ -119,6 +120,35 @@ function createService(overrides: ServiceOverrides = {}): IngestionSeam {
     mirrorRoot: overrides.mirrorRoot ?? mirrorRoot,
     parser: overrides.parser ?? new RejectingParser(),
     indexer,
+  });
+}
+
+function pdfParser(texts: string[]): ParserWorker {
+  return {
+    parse: async () => ({
+      documentMeta: {
+        title: "policy.pdf",
+        mediaType: "application/pdf",
+        contentHash: "a".repeat(64),
+        parserEngine: "mineru",
+      },
+      segments: texts.map((text, index) => ({
+        text,
+        anchor: { kind: "page", pageNumber: index + 1, sectionPath: [] },
+      })),
+    }),
+  };
+}
+
+function createRetrieval(embeddingProvider = new CountingEmbeddingProvider()) {
+  return createRetrievalService({
+    db,
+    mirrorRoot,
+    embeddingProvider,
+    reranker: {
+      rerank: async ({ documents }) =>
+        documents.map((_, index) => ({ index, score: 1 })),
+    },
   });
 }
 
@@ -393,6 +423,62 @@ describe("IngestionSeam", () => {
       await bm25ActiveChunkCount(sourceId, "freshonlytoken"),
     ).toBeGreaterThan(0);
   });
+
+  it("rejects an empty first parse without creating a document", async () => {
+    const sourceId = await createSource();
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(directory, "policy.pdf", "empty");
+    const service = createService({ parser: pdfParser([]) });
+
+    expect(await service.submitDocument({ sourceId, filePath })).toMatchObject({
+      status: "FAILED",
+      documentId: null,
+      errorCode: "no_indexable_content",
+    });
+    expect(
+      await service.listDocuments({ sourceId, includeInactive: true }),
+    ).toEqual([]);
+  });
+
+  it.each([
+    { name: "no segments", texts: [] },
+    { name: "only whitespace", texts: ["  \n\t"] },
+  ])(
+    "rejects a PDF update with $name and keeps the previous version searchable",
+    async ({ texts }) => {
+      const sourceId = await createSource();
+      const directory = await createCaseDirectory();
+      const filePath = await writeCaseFile(directory, "policy.pdf", "valid");
+      const initial = createService({ parser: pdfParser(["retentionpolicy"]) });
+      const first = await initial.submitDocument({ sourceId, filePath });
+      expect(first.status).toBe("READY");
+      requireDocumentId(first.documentId);
+
+      await writeFile(filePath, "empty update");
+      const service = createService({ parser: pdfParser(texts) });
+      const update = await service.submitDocument({ sourceId, filePath });
+      expect(update).toMatchObject({
+        status: "FAILED",
+        documentId: null,
+        errorCode: "no_indexable_content",
+      });
+      expect(await service.getJob(update.jobId)).toEqual(update);
+      expect(
+        await service.listDocuments({ sourceId, includeInactive: true }),
+      ).toMatchObject([
+        { documentId: first.documentId, version: 1, isActive: true },
+      ]);
+      const hits = await createRetrieval().search({
+        sourceIds: [sourceId],
+        mode: "hybrid",
+        query: "retentionpolicy",
+        topK: 5,
+      });
+      expect(hits).toMatchObject([
+        { documentId: first.documentId, content: "retentionpolicy" },
+      ]);
+    },
+  );
 
   it("leaves the previous mirror untouched when a same-title update fails to persist", async () => {
     const sourceId = await createSource(false);
@@ -672,6 +758,63 @@ describe("IngestionSeam", () => {
       extractHyperedge: false,
     });
     expect(Number.isNaN(Date.parse(finance?.createdAt ?? ""))).toBe(false);
+  });
+
+  it("keeps the current rg mirror when deleting an older version", async () => {
+    const sourceId = await createSource();
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(directory, "policy.md", "OLD_MARKER");
+    const service = createService();
+    const first = await service.submitDocument({ sourceId, filePath });
+    requireDocumentId(first.documentId);
+    await writeFile(filePath, "# Policy\nNEW_MARKER");
+    const second = await service.submitDocument({ sourceId, filePath });
+    requireDocumentId(second.documentId);
+
+    const retrieval = createRetrieval();
+    const search = (query: string) =>
+      retrieval.search({ sourceIds: [sourceId], mode: "rg", query, topK: 5 });
+    const before = await search("NEW_MARKER");
+    expect(before).toMatchObject([
+      {
+        documentId: second.documentId,
+        anchor: {
+          kind: "line",
+          filePath: "policy.md",
+          startLine: 2,
+          endLine: 2,
+        },
+      },
+    ]);
+
+    await service.deleteDocument(first.documentId);
+    expect(await search("NEW_MARKER")).toEqual(before);
+    await service.deleteDocument(first.documentId);
+    expect(await search("NEW_MARKER")).toEqual(before);
+    expect(await search("OLD_MARKER")).toEqual([]);
+    expect(
+      await service.listDocuments({ sourceId, includeInactive: true }),
+    ).toMatchObject([{ documentId: second.documentId, isActive: true }]);
+
+    await service.deleteDocument(second.documentId);
+    expect(await search("NEW_MARKER")).toEqual([]);
+  });
+
+  it("preserves the document if active mirror cleanup fails", async () => {
+    const sourceId = await createSource();
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(directory, "policy.md", "policy");
+    const service = createService();
+    const job = await service.submitDocument({ sourceId, filePath });
+    requireDocumentId(job.documentId);
+    const mirror = path.join(mirrorRoot, sourceId, "policy.md");
+    await rm(mirror);
+    await mkdir(mirror);
+
+    await expect(service.deleteDocument(job.documentId)).rejects.toThrow();
+    expect(await service.listDocuments({ sourceId })).toMatchObject([
+      { documentId: job.documentId, isActive: true },
+    ]);
   });
 
   it("deletes database rows and the sandbox mirror file", async () => {

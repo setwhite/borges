@@ -224,6 +224,12 @@ export function createIngestionService(
         evidence,
         extractHyperedge: source.extractHyperedge,
       });
+      if (prepared.chunks.length === 0) {
+        throw new IngestionFailure(
+          "no_indexable_content",
+          "document produced no indexable chunks",
+        );
+      }
       mirrorText = parsed.mirrorText;
       persisted = await persistVersion({
         sourceId: input.sourceId,
@@ -368,26 +374,28 @@ export function createIngestionService(
 
   async function deleteDocument(documentId: string): Promise<void> {
     requireUuid(documentId, "documentId");
-    const [document] = await db
-      .select({
-        sourceId: documents.sourceId,
-        title: documents.title,
-        parserEngine: documents.parserEngine,
-      })
-      .from(documents)
-      .where(eq(documents.id, documentId))
-      .limit(1);
-    if (!document) {
-      return;
-    }
-    if (document.parserEngine === DIRECT_TEXT_PARSER_ENGINE) {
-      await deleteMirrorFile({
-        mirrorRoot,
-        sourceId: document.sourceId,
-        relativePath: document.title,
-      });
-    }
-    await db.delete(documents).where(eq(documents.id, documentId));
+    await db.transaction(async (tx) => {
+      const [deleted] = await tx
+        .delete(documents)
+        .where(eq(documents.id, documentId))
+        .returning({
+          sourceId: documents.sourceId,
+          title: documents.title,
+          parserEngine: documents.parserEngine,
+          isActive: documents.isActive,
+        });
+      // Versions share a mirror path. Keep the row locked through cleanup.
+      if (
+        deleted?.isActive &&
+        deleted.parserEngine === DIRECT_TEXT_PARSER_ENGINE
+      ) {
+        await deleteMirrorFile({
+          mirrorRoot,
+          sourceId: deleted.sourceId,
+          relativePath: deleted.title,
+        });
+      }
+    });
   }
 
   async function parseEvidence(
