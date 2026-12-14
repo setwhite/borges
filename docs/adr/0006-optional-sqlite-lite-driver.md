@@ -8,7 +8,7 @@
 
 - 标准版继续用 ParadeDB，即 PostgreSQL 加 `pgvector` HNSW 加 `pg_search` BM25，承担并发、多租户与生产部署。
 - Lite 版用 SQLite 加 `sqlite-vec` 向量扩展加 FTS5 `bm25()`，承载同样 7 张核心表：`sources`、`documents`、`ingestion_jobs`、`chunks`、`events`、`entities`、`event_entities`。
-- `rg` 模式不依赖数据库，两种驱动共用同一实现与沙箱。
+- `rg` 的文件扫描与沙箱可以共用。筛选可见分块和映射行号仍需查询数据库。
 - 迁移分目录维护。PostgreSQL 保留 `apps/server/drizzle/`。新增 `apps/server/drizzle-sqlite/` 与 `drizzle.sqlite.config.ts`。
 - SQLite 连接固定启用 WAL、`busy_timeout=5000` 与 `foreign_keys=on`，并显式加载 `sqlite-vec` 扩展。
 
@@ -24,7 +24,7 @@
 
 - 去掉 Docker 与 WSL 前置依赖。Windows 与 macOS 用户装完 Node、`pnpm`、`uv` 与 `ripgrep` 就能启动，适合演示与个人使用。
 - WeKnora 已用 `DB_DRIVER=sqlite`、`sqlite-vec` 与独立 SQLite 迁移目录验证该形态可行，边界划分可复用。
-- 现有领域层已按 Seam 切开。驱动切换只落在 `storage/`、迁移与少量 SQL 方言适配。检索、入库与智能体逻辑不必重写。
+- 公开接口可以保持不变。但入库事务和检索 SQL 分布在业务模块内，不能只替换 `storage/`。
 
 ## 代价
 

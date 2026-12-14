@@ -2,7 +2,7 @@
 
 ## 验收
 
-AC 只按 [todo-07-eval-harness.md](file:///C:/Users/Charles%20Liu/Desktop/borges/docs/todos/todo-07-eval-harness.md) 的「验收标准」四条判定；交付物逐条单列。
+AC 只按 原任务 todo-07（原文见 `git show fe83a9d:docs/todos/todo-07-eval-harness.md`） 的「验收标准」四条判定；交付物逐条单列。
 
 - AC1 通过：`just check` 全绿（biome 70 文件、tsc --noEmit、depcruise 65 模块 121 依赖 0 违规、vitest 132 通过，其中 eval.test.ts 26 通过；ruff、basedpyright、pytest 25 通过）。
 - AC2 通过：`pnpm --filter @borges/server run build` 退出 0；`pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json` 退出 0。
@@ -20,7 +20,7 @@ AC 只按 [todo-07-eval-harness.md](file:///C:/Users/Charles%20Liu/Desktop/borge
 
 范围蔓延（不计入结论）：
 
-- [biome.json:5](file:///C:/Users/Charles%20Liu/Desktop/borges/biome.json) 新增 `.tmp` 忽略项，超出 todo 只提到 `.gitignore` 的改动范围。`evals/cache` 忽略项本身合理。
+- [biome.json:5](../../biome.json) 新增 `.tmp` 忽略项，超出 todo 只提到 `.gitignore` 的改动范围。`evals/cache` 忽略项本身合理。
 
 ## 实跑缺陷与安全前提
 
@@ -67,13 +67,13 @@ AC 只按 [todo-07-eval-harness.md](file:///C:/Users/Charles%20Liu/Desktop/borge
 
 ## 质量建议
 
-- [apps/server/scripts/eval.ts:22](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/scripts/eval.ts) | 默认输出落 `docs/evals/latest.json`，该目录已由 `.gitkeep` 建为跟踪目录 | 第三方语料许可要求署名，报告未带 sources/许可字段，提交即失去归属信息
-- [apps/server/src/eval/runner.ts:286](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/src/eval/runner.ts) | `?? null` 把「跨语言文档」与「文档失效」压成同一状态 | 单语言报告无法自查串库，指标可解释性下降
-- [apps/server/src/eval/metrics.ts:240](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/src/eval/metrics.ts) | recall/MRR 按 chunk 序列计算，未先按 documentId 去重 | 与常见文档级 recall@k 口径不同，重复 chunk 会压低指标
-- [apps/server/src/eval/metrics.ts:91](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/src/eval/metrics.ts) | 字面包含匹配对 ≤2 字 CJK 子串与否定句无免疫力 | 探针 `['7日']`、`['陈巍','王晓晨']` 均返回 true
-- [apps/server/src/eval/transform.ts:17](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/src/eval/transform.ts) | en 干扰文档固定 10 篇且随机选题材 | en 池 51 篇、精度 0.52，测得指标偏乐观
-- [apps/server/src/eval/transform.ts:823](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/src/eval/transform.ts) | `pickPassage` 取包含答案的最短段落，zh 正文档均值 540 字节 | 单 chunk 短文降低检索难度，zh MRR=1.0 的可迁移性弱
-- [apps/server/tests/eval.test.ts](file:///C:/Users/Charles%20Liu/Desktop/borges/apps/server/tests/eval.test.ts) | 覆盖归因与指标边界，但没有「单语言 + 双语言信源共存」用例 | 缺陷 2 属于测试未覆盖的路径，建议补 fake Seam 用例
+- [apps/server/scripts/eval.ts:22](../../apps/server/scripts/eval.ts) | 默认输出落 `docs/evals/latest.json`，该目录已由 `.gitkeep` 建为跟踪目录 | 第三方语料许可要求署名，报告未带 sources/许可字段，提交即失去归属信息
+- [apps/server/src/eval/runner.ts:286](../../apps/server/src/eval/runner.ts) | `?? null` 把「跨语言文档」与「文档失效」压成同一状态 | 单语言报告无法自查串库，指标可解释性下降
+- [apps/server/src/eval/metrics.ts:240](../../apps/server/src/eval/metrics.ts) | recall/MRR 按 chunk 序列计算，未先按 documentId 去重 | 与常见文档级 recall@k 口径不同，重复 chunk 会压低指标
+- [apps/server/src/eval/metrics.ts:91](../../apps/server/src/eval/metrics.ts) | 字面包含匹配对 ≤2 字 CJK 子串与否定句无免疫力 | 探针 `['7日']`、`['陈巍','王晓晨']` 均返回 true
+- [apps/server/src/eval/transform.ts:17](../../apps/server/src/eval/transform.ts) | en 干扰文档固定 10 篇且随机选题材 | en 池 51 篇、精度 0.52，测得指标偏乐观
+- [apps/server/src/eval/transform.ts:823](../../apps/server/src/eval/transform.ts) | `pickPassage` 取包含答案的最短段落，zh 正文档均值 540 字节 | 单 chunk 短文降低检索难度，zh MRR=1.0 的可迁移性弱
+- [apps/server/tests/eval.test.ts](../../apps/server/tests/eval.test.ts) | 覆盖归因与指标边界，但没有「单语言 + 双语言信源共存」用例 | 缺陷 2 属于测试未覆盖的路径，建议补 fake Seam 用例
 
 ## 复跑提示
 
