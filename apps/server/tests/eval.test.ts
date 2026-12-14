@@ -1273,6 +1273,14 @@ function lineAnchor(filePath: string): SearchHit["anchor"] {
 }
 
 class FakeIngestion implements IngestionSeam {
+  async enqueueDocument(): Promise<never> {
+    throw new Error("eval must wait for ingestion");
+  }
+
+  async runNextJob(): Promise<never> {
+    throw new Error("eval must not run the queue");
+  }
+
   async checkIndexProfile(_sourceId: string): Promise<string> {
     return SHA_A;
   }

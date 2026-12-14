@@ -59,6 +59,7 @@ export interface PersistIndexInput {
   tenantId: string;
   aclTags: string[];
   prepared: PreparedIndex;
+  isActive?: boolean;
 }
 
 export interface IndexingResult {
@@ -190,7 +191,7 @@ async function persistIndex(
         searchText: chunk.searchText,
         anchor: chunk.anchor,
         embedding: chunk.embedding,
-        isActive: true,
+        isActive: input.isActive ?? true,
       })),
     )
     .returning({ id: chunks.id, seq: chunks.seq });
@@ -229,7 +230,7 @@ async function persistEvents(
         acl: input.aclTags,
         summary: event.summary,
         embedding: event.embedding,
-        isActive: true,
+        isActive: input.isActive ?? true,
       })
       .returning({ id: events.id });
     if (!insertedEvent) {

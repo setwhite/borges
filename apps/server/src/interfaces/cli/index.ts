@@ -2,6 +2,7 @@ import { Command, CommanderError, InvalidArgumentError } from "commander";
 import type { AskRequest } from "../../agent/index.js";
 import type {
   CreateSourceInput,
+  IngestionJobView,
   ListDocumentsInput,
   SourceFilter,
   SubmitDocumentInput,
@@ -18,6 +19,7 @@ import {
 import {
   CliConfirmationRequired,
   type CliFailure,
+  CliJobNotFound,
   EXIT_CODES,
   failureFromError,
   usageFailure,
@@ -29,18 +31,25 @@ import {
   renderError,
   renderHits,
   renderJob,
+  renderNoPendingJobs,
   renderSource,
   renderSources,
 } from "./text.js";
 
 const PROGRAM = "borges";
 const RETRIEVAL_MODES: readonly RetrievalMode[] = ["hybrid", "hyperedge", "rg"];
+export const WORKER_IDLE_BACKOFF = {
+  initialMs: 250,
+  maxMs: 5_000,
+} as const;
 
 export type OutputFormat = "json" | "text";
 
 export interface CliIO {
   stdout(text: string): void;
   stderr(text: string): void;
+  /** Stops long-running commands such as `worker` without aborting the job in flight. */
+  signal?: AbortSignal;
 }
 
 export interface Cli {
@@ -50,6 +59,7 @@ export interface Cli {
 interface RunContext {
   format: OutputFormat;
   retryArgv: string[] | null;
+  signal: AbortSignal | undefined;
 }
 
 interface FormatOptions {
@@ -81,6 +91,15 @@ interface IngestOptions extends FormatOptions {
   title?: string;
   tenantId?: string;
   aclTag?: string[];
+  async?: boolean;
+}
+
+interface JobsGetOptions extends FormatOptions {
+  jobId: string;
+}
+
+interface WorkerOptions extends FormatOptions {
+  once?: boolean;
 }
 
 interface SearchOptions extends FormatOptions {
@@ -111,8 +130,12 @@ export function createCli(
   const writeErr = io.stderr ?? ((text: string) => process.stderr.write(text));
   return {
     run: async (argv) => {
-      const context: RunContext = { format: "json", retryArgv: null };
-      const program = buildProgram(deps, writeOut, context);
+      const context: RunContext = {
+        format: "json",
+        retryArgv: null,
+        signal: io.signal,
+      };
+      const program = buildProgram(deps, writeOut, writeErr, context);
       try {
         await program.parseAsync(argv, { from: "user" });
         return EXIT_CODES.success;
@@ -131,6 +154,7 @@ export function createCli(
 function buildProgram(
   deps: InterfaceDependencies,
   write: (text: string) => void,
+  writeErr: (text: string) => void,
   context: RunContext,
 ): Command {
   const program = new Command();
@@ -222,6 +246,7 @@ function buildProgram(
     .option("--title <title>", "document title override")
     .option("--tenant-id <tenantId>", "tenant scope")
     .option("--acl-tag <aclTag>", "ACL tag override", collect, [])
+    .option("--async", "queue the job instead of waiting for it", false)
     .option(
       "--format <format>",
       "output format: json or text",
@@ -232,8 +257,64 @@ function buildProgram(
       context.format = options.format;
       // No retry_argv: --file carries an absolute path, which ADR-0005 keeps out of errors.
       const input = submitDocumentInput(options);
-      const job = await deps.ingestion.submitDocument(input);
+      const job =
+        options.async === true
+          ? await deps.ingestion.enqueueDocument(input)
+          : await deps.ingestion.submitDocument(input);
       emit(write, options.format, job, () => renderJob(job));
+    });
+
+  const jobsCommand = program
+    .command("jobs")
+    .description("Inspect ingestion jobs");
+
+  jobsCommand
+    .command("get")
+    .description("Show an ingestion job")
+    .option("--job-id <jobId>", "job id")
+    .option(
+      "--format <format>",
+      "output format: json or text",
+      parseFormat,
+      "json",
+    )
+    .action(async (options: JobsGetOptions) => {
+      context.format = options.format;
+      const jobId = requireOption(options.jobId, "--job-id");
+      context.retryArgv = jobsGetRetryArgv(jobId, options.format);
+      const job = await deps.ingestion.getJob(jobId);
+      if (job === null) {
+        throw new CliJobNotFound(jobId);
+      }
+      emit(write, options.format, job, () => renderJob(job));
+    });
+
+  program
+    .command("worker")
+    .description("Process queued ingestion jobs")
+    .option("--once", "process at most one queued job and exit", false)
+    .option(
+      "--format <format>",
+      "output format: json or text",
+      parseFormat,
+      "json",
+    )
+    .action(async (options: WorkerOptions) => {
+      context.format = options.format;
+      context.retryArgv = workerRetryArgv(
+        options.once === true,
+        options.format,
+      );
+      if (options.once === true) {
+        // A FAILED job is a job result, not a CLI failure: it stays on stdout.
+        const job = await deps.ingestion.runNextJob();
+        if (job !== null) {
+          reportJobFailure(writeErr, job);
+        }
+        emit(write, options.format, job, () => renderJobOrIdle(job));
+        return;
+      }
+      await runWorker(deps, { write, writeErr }, context);
     });
 
   program
@@ -329,6 +410,92 @@ function emit(
     return;
   }
   write(`${JSON.stringify({ ok: true, data }, null, 2)}\n`);
+}
+
+function renderJobOrIdle(job: IngestionJobView | null): string {
+  return job === null ? renderNoPendingJobs() : renderJob(job);
+}
+
+function reportJobFailure(
+  writeErr: (text: string) => void,
+  job: IngestionJobView,
+): void {
+  if (job.status !== "FAILED") {
+    return;
+  }
+  writeErr(`job ${job.jobId} failed: ${job.errorCode ?? "ingestion_failed"}\n`);
+}
+
+interface WorkerWriters {
+  write(text: string): void;
+  writeErr(text: string): void;
+}
+
+interface WorkerStop {
+  signal: AbortSignal;
+  release(): void;
+}
+
+async function runWorker(
+  deps: InterfaceDependencies,
+  writers: WorkerWriters,
+  context: RunContext,
+): Promise<void> {
+  const stop = workerStopSignal(context.signal);
+  let idleMs: number = WORKER_IDLE_BACKOFF.initialMs;
+  try {
+    while (!stop.signal.aborted) {
+      const job = await deps.ingestion.runNextJob();
+      if (job !== null) {
+        reportJobFailure(writers.writeErr, job);
+        emit(writers.write, context.format, job, () => renderJob(job));
+        idleMs = WORKER_IDLE_BACKOFF.initialMs;
+        continue;
+      }
+      // An idle worker sleeps with exponential backoff instead of spinning.
+      await sleepUnlessAborted(idleMs, stop.signal);
+      idleMs = Math.min(idleMs * 2, WORKER_IDLE_BACKOFF.maxMs);
+    }
+  } finally {
+    stop.release();
+  }
+}
+
+function workerStopSignal(signal: AbortSignal | undefined): WorkerStop {
+  if (signal !== undefined) {
+    return { signal, release: () => {} };
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  process.on("SIGINT", abort);
+  process.on("SIGTERM", abort);
+  return {
+    signal: controller.signal,
+    release: () => {
+      process.off("SIGINT", abort);
+      process.off("SIGTERM", abort);
+    },
+  };
+}
+
+function sleepUnlessAborted(
+  durationMs: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, durationMs);
+    // A stop request ends the idle wait instead of waiting out the delay.
+    signal.addEventListener("abort", done, { once: true });
+
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+  });
 }
 
 function renderFailure(failure: CliFailure, format: OutputFormat): string {
@@ -562,6 +729,14 @@ function askRetryArgv(request: AskRequest, format: OutputFormat): string[] {
     ],
     format,
   );
+}
+
+function jobsGetRetryArgv(jobId: string, format: OutputFormat): string[] {
+  return withFormat([PROGRAM, "jobs", "get", "--job-id", jobId], format);
+}
+
+function workerRetryArgv(once: boolean, format: OutputFormat): string[] {
+  return withFormat([PROGRAM, "worker", ...(once ? ["--once"] : [])], format);
 }
 
 function deleteRetryArgv(documentId: string, format: OutputFormat): string[] {

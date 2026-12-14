@@ -34,6 +34,7 @@ import {
   documents,
   entities,
   eventEntities,
+  ingestionJobs,
   sources,
 } from "../src/storage/schema.js";
 
@@ -134,6 +135,7 @@ function createService(overrides: ServiceOverrides = {}): IngestionSeam {
     },
     db,
     mirrorRoot: overrides.mirrorRoot ?? mirrorRoot,
+    env: { INGEST_SNAPSHOT_ROOT: path.join(workDirectory, "ingestion") },
     parser: overrides.parser ?? new RejectingParser(),
     indexer,
   });
@@ -289,6 +291,286 @@ afterEach(async () => {
 afterAll(async () => {
   await database.close();
   await rm(workDirectory, { recursive: true, force: true });
+});
+
+describe("durable ingestion", () => {
+  async function fixture() {
+    const actor: Principal = {
+      role: "admin",
+      tenantId: randomUUID(),
+      aclTags: ["legal"],
+    };
+    const embedding = new CountingEmbeddingProvider();
+    const service = createService({ actor, embedding });
+    const { sourceId } = await service.createSource({ name: "queue" });
+    createdSourceIds.push(sourceId);
+    const directory = await createCaseDirectory();
+    const filePath = await writeCaseFile(
+      directory,
+      "policy.md",
+      "original policy",
+    );
+    const target = path.join(mirrorRoot, sourceId, "policy.md");
+    return { actor, service, embedding, sourceId, directory, filePath, target };
+  }
+
+  async function record(jobId: string) {
+    const [row] = await db
+      .select()
+      .from(ingestionJobs)
+      .where(eq(ingestionJobs.id, jobId));
+    if (!row) throw new Error("job missing");
+    return row;
+  }
+
+  it("returns PENDING with an immutable input and lets exactly one scoped worker claim it", async () => {
+    const { actor, service, embedding, filePath, sourceId, target } =
+      await fixture();
+    const job = await service.enqueueDocument({
+      filePath,
+      sourceId,
+      aclTags: ["legal"],
+    });
+    expect(job).toMatchObject({ status: "PENDING", documentId: null });
+    expect(embedding.calls).toBe(0);
+    await writeFile(filePath, "changed after submission");
+    const other = createService({
+      actor: { ...actor, tenantId: randomUUID() },
+    });
+    const restricted = createService({ actor: { ...actor, aclTags: [] } });
+    const reader = createService({ actor: { ...actor, role: "reader" } });
+    await expect(
+      reader.enqueueDocument({ filePath, sourceId }),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    await expect(reader.runNextJob()).rejects.toMatchObject({
+      code: "forbidden",
+    });
+    expect(await other.runNextJob()).toBeNull();
+    expect(await restricted.runNextJob()).toBeNull();
+    expect(await restricted.getJob(job.jobId)).toBeNull();
+    const results = await Promise.all([
+      service.runNextJob(),
+      service.runNextJob(),
+    ]);
+    expect(results.filter(Boolean)).toMatchObject([
+      { jobId: job.jobId, status: "READY" },
+    ]);
+    expect(await readFile(target, "utf8")).toBe("original policy");
+    expect(await record(job.jobId)).toMatchObject({
+      attempts: 1,
+      leaseUntil: null,
+      snapshot: null,
+      stagedDocumentId: null,
+    });
+    expect(embedding.calls).toBe(1);
+    await expect(
+      restricted.enqueueDocument({ filePath, sourceId }),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    expect(await service.runNextJob()).toBeNull();
+  });
+
+  it("never replays legacy jobs and bounds retries when uncommitted work repeatedly crashes", async () => {
+    const { actor, service, sourceId, filePath, embedding } = await fixture();
+    await db
+      .insert(ingestionJobs)
+      .values({ tenantId: actor.tenantId, sourceId, status: "PARSING" });
+    expect(await service.runNextJob()).toBeNull();
+    const job = await service.enqueueDocument({ sourceId, filePath });
+    await db
+      .update(ingestionJobs)
+      .set({ status: "PARSING", attempts: 3, leaseUntil: new Date(0) })
+      .where(eq(ingestionJobs.id, job.jobId));
+    expect(await service.runNextJob()).toMatchObject({
+      status: "FAILED",
+      errorCode: "attempts_exhausted",
+    });
+    expect(embedding.calls).toBe(0);
+    expect(await service.runNextJob()).toBeNull();
+  });
+
+  it("checks the stored SHA-256 before indexing and reaps snapshots left after terminal commit", async () => {
+    const { service, sourceId, filePath, embedding } = await fixture();
+    const job = await service.enqueueDocument({ sourceId, filePath });
+    const { snapshot } = await record(job.jobId);
+    if (!snapshot) throw new Error("job missing snapshot");
+    await db
+      .update(ingestionJobs)
+      .set({ snapshot: { ...snapshot, contentHash: "0".repeat(64) } })
+      .where(eq(ingestionJobs.id, job.jobId));
+    expect(await service.runNextJob()).toMatchObject({
+      status: "FAILED",
+      errorCode: "snapshot_corrupted",
+    });
+    expect(embedding.calls).toBe(0);
+    const interrupted = await service.enqueueDocument({ sourceId, filePath });
+    await db
+      .update(ingestionJobs)
+      .set({ status: "FAILED" })
+      .where(eq(ingestionJobs.id, interrupted.jobId));
+    expect(await service.runNextJob()).toBeNull();
+    expect((await record(interrupted.jobId)).snapshot).toBeNull();
+    expect(
+      existsSync(path.join(workDirectory, "ingestion", interrupted.jobId)),
+    ).toBe(false);
+  });
+
+  it("fences an expired parser, including late failure, after another worker publishes", async () => {
+    const { actor, service, directory, sourceId } = await fixture();
+    const filePath = await writeCaseFile(
+      directory,
+      "manual.pdf",
+      "pdf fixture",
+    );
+    const job = await service.enqueueDocument({ filePath, sourceId });
+    await rm(filePath);
+    const replacement = createService({
+      actor,
+      parser: pdfParser(["second attempt"]),
+    });
+    let takeover: Awaited<ReturnType<IngestionSeam["runNextJob"]>> = null;
+    const stalled = createService({
+      actor,
+      parser: {
+        async parse() {
+          await db
+            .update(ingestionJobs)
+            .set({ leaseUntil: new Date(0) })
+            .where(eq(ingestionJobs.id, job.jobId));
+          takeover = await replacement.runNextJob();
+          throw new Error("late failure");
+        },
+      },
+    });
+    const result = await stalled.runNextJob();
+    expect(takeover).toMatchObject({ status: "READY", jobId: job.jobId });
+    expect(result).toEqual(takeover);
+    expect(await record(job.jobId)).toMatchObject({
+      attempts: 2,
+      status: "READY",
+      errorCode: null,
+    });
+    expect(await countDocuments(sourceId)).toBe(1);
+  });
+
+  it("prevents a stale indexer from committing even before a replacement claims the task", async () => {
+    const { actor, service, embedding, filePath, sourceId } = await fixture();
+    const job = await service.enqueueDocument({ filePath, sourceId });
+    const stale = createService({
+      actor,
+      embedding: {
+        identity: embedding.identity,
+        async embed(texts) {
+          await db
+            .update(ingestionJobs)
+            .set({ leaseUntil: new Date(0) })
+            .where(eq(ingestionJobs.id, job.jobId));
+          return embedding.embed(texts);
+        },
+      },
+    });
+    expect(await stale.runNextJob()).toMatchObject({ status: "INDEXING" });
+    expect(await countDocuments(sourceId)).toBe(0);
+    expect(await service.runNextJob()).toMatchObject({ status: "READY" });
+    expect(await countDocuments(sourceId)).toBe(1);
+  });
+
+  it("resumes a committed, invisible index without re-embedding or retiring the old mirror early", async () => {
+    const { service, actor, sourceId, embedding, filePath, target } =
+      await fixture();
+    const original = await service.submitDocument({ sourceId, filePath });
+    await writeFile(filePath, "second policy");
+    const job = await service.enqueueDocument({ sourceId, filePath });
+    const base = createDocumentIndexer({
+      embeddingProvider: embedding,
+      chunker: { maxChars: 600 },
+    });
+    // Expire the lease in the same transaction that commits the staged index.
+    const interrupted = createService({
+      actor,
+      indexer: {
+        ...base,
+        async persist(tx, input) {
+          const result = await base.persist(tx, input);
+          await tx
+            .update(ingestionJobs)
+            .set({ leaseUntil: new Date(0) })
+            .where(eq(ingestionJobs.id, job.jobId));
+          return result;
+        },
+      },
+    });
+    expect(await interrupted.runNextJob()).toMatchObject({
+      status: "INDEXING",
+      documentId: null,
+    });
+    const stage = (await record(job.jobId)).stagedDocumentId;
+    expect(stage).toBeTruthy();
+    expect(
+      await service.listDocuments({ sourceId, includeInactive: true }),
+    ).toMatchObject([{ documentId: original.documentId, isActive: true }]);
+    expect(await readFile(target, "utf8")).toBe("original policy");
+    expect(await bm25ActiveChunkCount(sourceId, "second")).toBe(0);
+    const calls = embedding.calls;
+    expect(await service.runNextJob()).toMatchObject({
+      status: "READY",
+      documentId: stage,
+    });
+    expect(embedding.calls).toBe(calls);
+    expect(await service.listDocuments({ sourceId })).toMatchObject([
+      { documentId: stage, version: 2 },
+    ]);
+    expect(await readFile(target, "utf8")).toBe("second policy");
+    expect(await bm25ActiveChunkCount(sourceId, "second")).toBe(1);
+  });
+
+  it("never replaces a newer version with a delayed job", async () => {
+    const { service, sourceId, filePath, target } = await fixture();
+    await service.enqueueDocument({ sourceId, filePath });
+    await writeFile(filePath, "newer policy");
+    const latest = await service.submitDocument({ sourceId, filePath });
+    expect(await service.runNextJob()).toMatchObject({
+      status: "FAILED",
+      errorCode: "version_conflict",
+    });
+    expect(await readFile(target, "utf8")).toBe("newer policy");
+    expect(await service.listDocuments({ sourceId })).toMatchObject([
+      { documentId: latest.documentId },
+    ]);
+  });
+
+  it("discards staging when the mirror fails and sanitizes the durable error", async () => {
+    const { actor, service, filePath, sourceId, target, directory } =
+      await fixture();
+    const original = await service.submitDocument({ sourceId, filePath });
+    await writeFile(filePath, "replacement");
+    const job = await service.enqueueDocument({ sourceId, filePath });
+    const invalid = await writeCaseFile(directory, "blocked", "file");
+    const worker = createIngestionService({
+      db,
+      actor,
+      mirrorRoot: invalid,
+      env: { INGEST_SNAPSHOT_ROOT: path.join(workDirectory, "ingestion") },
+      indexer: createDocumentIndexer({
+        embeddingProvider: new CountingEmbeddingProvider(),
+        chunker: { maxChars: 600 },
+      }),
+    });
+    expect(await worker.runNextJob()).toMatchObject({
+      status: "FAILED",
+      errorCode: "mirror_write_failed",
+      errorMessage: "mirror_write_failed",
+    });
+    expect(await record(job.jobId)).toMatchObject({
+      stagedDocumentId: null,
+      snapshot: null,
+      documentId: null,
+    });
+    expect(await readFile(target, "utf8")).toBe("original policy");
+    expect(await countDocuments(sourceId)).toBe(1);
+    expect(await service.listDocuments({ sourceId })).toMatchObject([
+      { documentId: original.documentId },
+    ]);
+  });
 });
 
 describe("IngestionSeam", () => {

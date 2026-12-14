@@ -49,7 +49,12 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
   );
   function session(actor: Principal): InterfaceDependencies {
     return {
-      ingestion: createIngestionService({ db: database.db, env, actor }),
+      ingestion: createIngestionService({
+        db: database.db,
+        env,
+        actor,
+        trace: (event) => logger.info(event, "ingestion"),
+      }),
       retrieval: {
         async search(request) {
           const scope = await authorizeRead(database.db, actor, request);

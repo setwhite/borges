@@ -3,7 +3,7 @@ import { type EvidenceIR, EvidenceIRSchema } from "../contracts/evidence-ir.js";
 import { IngestionFailure } from "./failures.js";
 
 export interface ParserWorker {
-  parse(filePath: string): Promise<EvidenceIR>;
+  parse(filePath: string, requestId?: string): Promise<EvidenceIR>;
 }
 
 interface ParserWorkerConfig {
@@ -16,8 +16,7 @@ function createParserWorkerClient(config: ParserWorkerConfig): ParserWorker {
   const endpoint = `${trimTrailingSlash(config.baseUrl)}/parse`;
   const fetchImpl = config.fetchImpl ?? fetch;
   return {
-    parse: async (filePath) => {
-      const requestId = randomUUID();
+    parse: async (filePath, requestId = randomUUID()) => {
       let response: Response;
       try {
         response = await fetchImpl(endpoint, {

@@ -30,6 +30,10 @@ export function renderDeletion(documentId: string): string {
   return `Deleted document ${documentId}.`;
 }
 
+export function renderNoPendingJobs(): string {
+  return "No pending jobs.";
+}
+
 export function renderJob(job: IngestionJobView): string {
   const lines = [
     `job ${job.jobId}  status=${job.status}  source=${job.sourceId}  document=${job.documentId ?? "-"}`,

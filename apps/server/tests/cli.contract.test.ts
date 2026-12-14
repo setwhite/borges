@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AgentError,
   type AskRequest,
@@ -11,7 +11,9 @@ import type {
   IngestionJobView,
   ListDocumentsInput,
   SourceView,
+  SubmitDocumentInput,
 } from "../src/ingestion/index.js";
+import { WORKER_IDLE_BACKOFF } from "../src/interfaces/cli/index.js";
 import {
   type CliErrorBody,
   type InterfaceDependencies,
@@ -81,8 +83,27 @@ const jobFixture: IngestionJobView = {
   errorMessage: null,
 };
 
+const queuedJobFixture: IngestionJobView = {
+  jobId: JOB_ID,
+  documentId: null,
+  sourceId: SOURCE_ID,
+  status: "PENDING",
+  errorCode: null,
+  errorMessage: null,
+};
+
+const failedJobFixture: IngestionJobView = {
+  ...queuedJobFixture,
+  status: "FAILED",
+  errorCode: "parse_failed",
+  errorMessage: "parse_failed",
+};
+
 type InjectedOperation =
   | "submitDocument"
+  | "enqueueDocument"
+  | "runNextJob"
+  | "getJob"
   | "search"
   | "ask"
   | "deleteDocument"
@@ -95,6 +116,10 @@ interface Calls {
   asks: AskRequest[];
   sourceCreates: CreateSourceInput[];
   documentLists: ListDocumentsInput[];
+  submissions: SubmitDocumentInput[];
+  enqueues: SubmitDocumentInput[];
+  jobLookups: string[];
+  runNextJobs: number;
 }
 
 const calls: Calls = {
@@ -103,17 +128,37 @@ const calls: Calls = {
   asks: [],
   sourceCreates: [],
   documentLists: [],
+  submissions: [],
+  enqueues: [],
+  jobLookups: [],
+  runNextJobs: 0,
 };
 let documentListResult: DocumentView[] = [documentFixture];
+let jobResult: IngestionJobView | null = jobFixture;
+let workerQueue: IngestionJobView[] = [];
+let onRunNextJob: () => void = () => {};
 const injected: Partial<Record<InjectedOperation, unknown>> = {};
 
 const deps: InterfaceDependencies = {
   ingestion: {
     checkIndexProfile: async () => "a".repeat(64),
     listSources: async () => [sourceFixture],
-    submitDocument: async () => {
+    submitDocument: async (input) => {
+      calls.submissions.push(input);
       throwInjected("submitDocument");
       return jobFixture;
+    },
+    enqueueDocument: async (input) => {
+      calls.enqueues.push(input);
+      throwInjected("enqueueDocument");
+      return queuedJobFixture;
+    },
+    runNextJob: async () => {
+      calls.runNextJobs += 1;
+      throwInjected("runNextJob");
+      const job = workerQueue.shift() ?? null;
+      onRunNextJob();
+      return job;
     },
     createSource: async (input) => {
       calls.sourceCreates.push(input);
@@ -125,7 +170,11 @@ const deps: InterfaceDependencies = {
       throwInjected("listDocuments");
       return documentListResult;
     },
-    getJob: async () => jobFixture,
+    getJob: async (jobId) => {
+      calls.jobLookups.push(jobId);
+      throwInjected("getJob");
+      return jobResult;
+    },
     deleteDocument: async (documentId) => {
       calls.deletes.push(documentId);
       throwInjected("deleteDocument");
@@ -153,7 +202,14 @@ beforeEach(() => {
   calls.asks.length = 0;
   calls.sourceCreates.length = 0;
   calls.documentLists.length = 0;
+  calls.submissions.length = 0;
+  calls.enqueues.length = 0;
+  calls.jobLookups.length = 0;
+  calls.runNextJobs = 0;
   documentListResult = [documentFixture];
+  jobResult = jobFixture;
+  workerQueue = [];
+  onRunNextJob = () => {};
   for (const operation of Object.keys(injected) as InjectedOperation[]) {
     delete injected[operation];
   }
@@ -549,6 +605,290 @@ describe("CLI documents list", () => {
   });
 });
 
+describe("CLI ingest", () => {
+  const ingestArgv = [
+    "ingest",
+    "--source-id",
+    SOURCE_ID,
+    "--file",
+    "/tmp/handbook.md",
+    "--title",
+    "handbook.md",
+  ];
+
+  it("submits synchronously by default and prints the job envelope", async () => {
+    const result = await runCli(ingestArgv);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: jobFixture });
+    expect(result.stderr).toBe("");
+    expect(calls.submissions).toEqual([
+      {
+        sourceId: SOURCE_ID,
+        filePath: "/tmp/handbook.md",
+        title: "handbook.md",
+      },
+    ]);
+    expect(calls.enqueues).toEqual([]);
+  });
+
+  it("enqueues without waiting with --async", async () => {
+    const result = await runCli([...ingestArgv, "--async"]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: queuedJobFixture,
+    });
+    expect(result.stderr).toBe("");
+    expect(calls.enqueues).toEqual([
+      {
+        sourceId: SOURCE_ID,
+        filePath: "/tmp/handbook.md",
+        title: "handbook.md",
+      },
+    ]);
+    expect(calls.submissions).toEqual([]);
+  });
+
+  it("renders the job line with --format text", async () => {
+    const result = await runCli([...ingestArgv, "--format", "text"]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(
+      `job ${JOB_ID}  status=READY  source=${SOURCE_ID}  document=${DOCUMENT_ID}\n`,
+    );
+    expect(result.stderr).toBe("");
+  });
+
+  it("maps an enqueue failure to exit 4 and never echoes the file path", async () => {
+    injected.enqueueDocument = new IngestionError(
+      "source_not_found",
+      `source not found: ${SOURCE_ID}`,
+    );
+
+    const result = await runCli([...ingestArgv, "--async"]);
+
+    expect(result.code).toBe(4);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("source_not_found");
+    expect(error.retryable).toBe(false);
+    expect(error.retry_argv).toBeUndefined();
+    expect(result.stderr).not.toContain("/tmp/handbook.md");
+  });
+});
+
+describe("CLI jobs get", () => {
+  it("prints the requested job envelope", async () => {
+    const result = await runCli(["jobs", "get", "--job-id", JOB_ID]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: jobFixture });
+    expect(result.stderr).toBe("");
+    expect(calls.jobLookups).toEqual([JOB_ID]);
+  });
+
+  it("renders the job line with --format text", async () => {
+    const result = await runCli([
+      "jobs",
+      "get",
+      "--job-id",
+      JOB_ID,
+      "--format",
+      "text",
+    ]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(
+      `job ${JOB_ID}  status=READY  source=${SOURCE_ID}  document=${DOCUMENT_ID}\n`,
+    );
+    expect(result.stderr).toBe("");
+  });
+
+  it("rejects a missing --job-id with exit 2 before calling the seam", async () => {
+    const result = await runCli(["jobs", "get"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("invalid_argument");
+    expect(error.message).toContain("--job-id");
+    expect(calls.jobLookups).toEqual([]);
+  });
+
+  it("rejects a bare jobs group with missing_command", async () => {
+    const result = await runCli(["jobs"]);
+
+    expect(result.code).toBe(2);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("missing_command");
+    expect(error.message).toContain("get");
+  });
+
+  it("maps an unknown job id to job_not_found with exit 4", async () => {
+    jobResult = null;
+
+    const result = await runCli(["jobs", "get", "--job-id", JOB_ID]);
+
+    expect(result.code).toBe(4);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("job_not_found");
+    expect(error.message).toContain(JOB_ID);
+    expect(error.retryable).toBe(false);
+    expect(error.retry_argv).toBeUndefined();
+  });
+
+  it("reports a FAILED job as data without failing the CLI", async () => {
+    jobResult = failedJobFixture;
+
+    const result = await runCli(["jobs", "get", "--job-id", JOB_ID]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: failedJobFixture,
+    });
+    expect(result.stderr).toBe("");
+  });
+
+  it("rebuilds retry_argv for an upstream failure", async () => {
+    injected.getJob = new RetrievalError(
+      "rg_unavailable",
+      "rg",
+      "storage unavailable",
+    );
+
+    const result = await runCli(["jobs", "get", "--job-id", JOB_ID]);
+
+    expect(result.code).toBe(7);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("rg_unavailable");
+    expect(error.retryable).toBe(true);
+    expect(error.retry_argv).toEqual([
+      "borges",
+      "jobs",
+      "get",
+      "--job-id",
+      JOB_ID,
+    ]);
+  });
+});
+
+describe("CLI worker", () => {
+  it("processes at most one job with --once", async () => {
+    workerQueue = [jobFixture, queuedJobFixture];
+
+    const result = await runCli(["worker", "--once"]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: jobFixture });
+    expect(result.stderr).toBe("");
+    expect(calls.runNextJobs).toBe(1);
+  });
+
+  it("returns data:null when --once finds no queued job", async () => {
+    const result = await runCli(["worker", "--once"]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: null });
+    expect(result.stderr).toBe("");
+    expect(calls.runNextJobs).toBe(1);
+  });
+
+  it("renders No pending jobs. for an idle --once text run", async () => {
+    const result = await runCli(["worker", "--once", "--format", "text"]);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("No pending jobs.\n");
+    expect(result.stderr).toBe("");
+  });
+
+  it("keeps a FAILED job on stdout and logs it to stderr", async () => {
+    workerQueue = [failedJobFixture];
+
+    const result = await runCli(["worker", "--once"]);
+
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: failedJobFixture,
+    });
+    expect(result.stderr).toBe(`job ${JOB_ID} failed: parse_failed\n`);
+  });
+
+  it("maps a thrown seam failure to a CLI error with retry_argv", async () => {
+    injected.runNextJob = new RetrievalError(
+      "rg_unavailable",
+      "rg",
+      "storage unavailable",
+    );
+
+    const result = await runCli(["worker", "--once"]);
+
+    expect(result.code).toBe(7);
+    expect(result.stdout).toBe("");
+    const error = errorBody(result.stderr);
+    expect(error.code).toBe("rg_unavailable");
+    expect(error.retry_argv).toEqual(["borges", "worker", "--once"]);
+  });
+
+  it("drains queued jobs and exits cleanly when the stop signal arrives", async () => {
+    workerQueue = [jobFixture, queuedJobFixture];
+    const controller = new AbortController();
+    onRunNextJob = () => {
+      if (calls.runNextJobs === 3) {
+        controller.abort();
+      }
+    };
+
+    const result = await runCli(["worker"], { signal: controller.signal });
+
+    expect(result.code).toBe(0);
+    expect(jsonEnvelopes(result.stdout)).toEqual([
+      { ok: true, data: jobFixture },
+      { ok: true, data: queuedJobFixture },
+    ]);
+    expect(result.stderr).toBe("");
+    expect(calls.runNextJobs).toBe(3);
+  });
+
+  it("backs off while idle instead of spinning", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const running = runCli(["worker"], { signal: controller.signal });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls.runNextJobs).toBe(1);
+
+      await Promise.resolve();
+      expect(calls.runNextJobs).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(WORKER_IDLE_BACKOFF.initialMs);
+      expect(calls.runNextJobs).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(WORKER_IDLE_BACKOFF.initialMs);
+      expect(calls.runNextJobs).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(WORKER_IDLE_BACKOFF.initialMs);
+      expect(calls.runNextJobs).toBe(3);
+
+      controller.abort();
+      const result = await running;
+
+      expect(result.code).toBe(0);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("CLI domain error exit codes", () => {
   const searchArgv = ["search", "--query", "revenue", "--source-id", SOURCE_ID];
   const askArgv = ["ask", "--query", "revenue?", "--source-id", SOURCE_ID];
@@ -886,15 +1226,21 @@ describe("CLI delete confirmation", () => {
 
 async function runCli(
   argv: string[],
+  options: { signal?: AbortSignal } = {},
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdout: string[] = [];
   const stderr: string[] = [];
   const cli = createCli(deps, {
     stdout: (text) => stdout.push(text),
     stderr: (text) => stderr.push(text),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   const code = await cli.run(argv);
   return { code, stdout: stdout.join(""), stderr: stderr.join("") };
+}
+
+function jsonEnvelopes(stdout: string): unknown[] {
+  return stdout.split(/\n(?=\{)/).map((chunk) => JSON.parse(chunk));
 }
 
 function throwInjected(operation: InjectedOperation): void {

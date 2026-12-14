@@ -90,20 +90,30 @@ const jobFixture: IngestionJobView = {
   errorMessage: null,
 };
 
+const queuedJobFixture: IngestionJobView = {
+  ...jobFixture,
+  documentId: null,
+  status: "PENDING",
+};
+
 interface RecordedCalls {
   sourceFilters: (SourceFilter | undefined)[];
   documents: SubmitDocumentInput[];
+  enqueues: SubmitDocumentInput[];
   sourceCreates: CreateSourceInput[];
   documentLists: ListDocumentsInput[];
   searches: SearchRequest[];
+  runNextJobs: number;
 }
 
 const calls: RecordedCalls = {
   sourceFilters: [],
   documents: [],
+  enqueues: [],
   sourceCreates: [],
   documentLists: [],
   searches: [],
+  runNextJobs: 0,
 };
 
 let retrievalError: unknown = null;
@@ -122,6 +132,14 @@ const deps: InterfaceDependencies = {
     submitDocument: async (input) => {
       calls.documents.push(input);
       return jobFixture;
+    },
+    enqueueDocument: async (input) => {
+      calls.enqueues.push(input);
+      return queuedJobFixture;
+    },
+    runNextJob: async () => {
+      calls.runNextJobs += 1;
+      return null;
     },
     getJob: async (jobId) => (jobId === JOB_ID ? jobFixture : null),
     deleteDocument: async () => {},
@@ -197,6 +215,8 @@ function resetCalls(): void {
   calls.sourceCreates.length = 0;
   calls.documentLists.length = 0;
   calls.searches.length = 0;
+  calls.enqueues.length = 0;
+  calls.runNextJobs = 0;
   authCalls.length = 0;
   reporterFilters.length = 0;
   retrievalError = null;
@@ -815,6 +835,47 @@ describe("InterfaceSeam CLI", () => {
         title: "handbook.md",
       },
     ]);
+  });
+
+  it("queues the job with ingest --async instead of ingesting inline", async () => {
+    const { code, stdout, stderr } = await runCli([
+      "ingest",
+      "--source-id",
+      SOURCE_ID,
+      "--file",
+      "/tmp/handbook.md",
+      "--async",
+    ]);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ ok: true, data: queuedJobFixture });
+    expect(stderr).toBe("");
+    expect(calls.enqueues).toEqual([
+      { sourceId: SOURCE_ID, filePath: "/tmp/handbook.md" },
+    ]);
+    expect(calls.documents).toEqual([]);
+  });
+
+  it("reads one job through jobs get", async () => {
+    const { code, stdout, stderr } = await runCli([
+      "jobs",
+      "get",
+      "--job-id",
+      JOB_ID,
+    ]);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ ok: true, data: jobFixture });
+    expect(stderr).toBe("");
+  });
+
+  it("drains one job with worker --once and stops", async () => {
+    const { code, stdout, stderr } = await runCli(["worker", "--once"]);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toEqual({ ok: true, data: null });
+    expect(stderr).toBe("");
+    expect(calls.runNextJobs).toBe(1);
   });
 
   it("prints human-readable text with --format text", async () => {

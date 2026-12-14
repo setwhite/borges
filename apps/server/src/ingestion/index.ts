@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import {
   AccessError,
   type Principal,
@@ -48,13 +47,31 @@ import {
   type ParserWorker,
   createDefaultParserWorkerClient,
 } from "./parserWorker.js";
+import {
+  type Claim,
+  LeaseLost,
+  beginIndexing,
+  claimNext,
+  cleanupFinished,
+  lockClaim,
+  releaseSnapshot,
+  withHeartbeat,
+} from "./queue.js";
+import {
+  removeSnapshot,
+  saveSnapshot,
+  sha256File,
+  verifiedSnapshot,
+} from "./snapshot.js";
 
-export type IngestionJobStatus =
-  | "PENDING"
-  | "PARSING"
-  | "INDEXING"
-  | "READY"
-  | "FAILED";
+import {
+  type IngestionJobView,
+  markJobFailed,
+  markJobReady,
+  readJob,
+  setJobStatus,
+} from "./jobs.js";
+export type { IngestionJobStatus, IngestionJobView } from "./jobs.js";
 
 export interface SubmitDocumentInput {
   sourceId: string;
@@ -62,15 +79,6 @@ export interface SubmitDocumentInput {
   title?: string;
   tenantId?: string;
   aclTags?: string[];
-}
-
-export interface IngestionJobView {
-  jobId: string;
-  documentId: string | null;
-  sourceId: string;
-  status: IngestionJobStatus;
-  errorCode: string | null;
-  errorMessage: string | null;
 }
 
 export interface SourceFilter {
@@ -116,6 +124,8 @@ export interface SourceView {
 export interface IngestionSeam {
   checkIndexProfile(sourceId: string): Promise<string>;
   submitDocument(input: SubmitDocumentInput): Promise<IngestionJobView>;
+  enqueueDocument(input: SubmitDocumentInput): Promise<IngestionJobView>;
+  runNextJob(): Promise<IngestionJobView | null>;
   getJob(jobId: string): Promise<IngestionJobView | null>;
   deleteDocument(documentId: string): Promise<void>;
   listSources(filter?: SourceFilter): Promise<SourceView[]>;
@@ -129,29 +139,35 @@ export interface IngestionDependencies {
   parser?: ParserWorker;
   indexer?: DocumentIndexer;
   mirrorRoot?: string;
+  trace?: (event: {
+    requestId: string;
+    jobId: string;
+    attempt: number;
+    stage: string;
+    durationMs: number;
+    errorCode?: string;
+  }) => void;
   env?: NodeJS.ProcessEnv;
 }
 
 type QueryExecutor = DbClient | DbTransaction;
 
-interface PersistVersionResult {
-  newDocumentId: string;
-  previousDocumentId: string | null;
-  createdNewDocument: boolean;
+interface Submission {
+  sourceId: string;
+  tenantId: string;
+  title: string;
+  aclTags: string[];
 }
+type Source = NonNullable<Awaited<ReturnType<typeof readSource>>>;
 
-const JOB_TRANSITIONS: Record<
-  IngestionJobStatus,
-  readonly IngestionJobStatus[]
-> = {
-  PENDING: ["PARSING", "FAILED"],
-  PARSING: ["INDEXING", "READY", "FAILED"],
-  INDEXING: ["READY", "FAILED"],
-  READY: [],
-  FAILED: [],
-};
-
-const MAX_ERROR_MESSAGE_LENGTH = 2000;
+interface Execution extends Submission {
+  jobId: string;
+  filePath: string;
+  contentHash: string;
+  source: Source;
+  claim?: Claim;
+  requestId: string;
+}
 
 export function createIngestionService(
   dependencies: IngestionDependencies,
@@ -161,6 +177,9 @@ export function createIngestionService(
   const parser = dependencies.parser ?? createDefaultParserWorkerClient(env);
   const indexer = dependencies.indexer ?? createLazyDocumentIndexer(env);
   const mirrorRoot = dependencies.mirrorRoot ?? defaultMirrorRoot(env);
+  const snapshotRoot = path.resolve(
+    env.INGEST_SNAPSHOT_ROOT || path.join(mirrorRoot, "..", "ingestion"),
+  );
 
   async function checkIndexProfile(sourceId: string): Promise<string> {
     requireUuid(sourceId, "sourceId");
@@ -172,121 +191,282 @@ export function createIngestionService(
     return profileFingerprint(profile);
   }
 
+  async function submission(input: SubmitDocumentInput) {
+    requireRole(actor, "editor");
+    requireUuid(input.sourceId, "sourceId");
+    const { tenantId } = authorizedScope(actor, input);
+    const source = await requireSource(db, input.sourceId);
+    const data: Submission = {
+      sourceId: input.sourceId.toLowerCase(),
+      tenantId,
+      title: input.title ?? path.basename(input.filePath),
+      aclTags: [...new Set(input.aclTags ?? source.acl)],
+    };
+    return { data, source };
+  }
+
+  async function requireSource(
+    executor: QueryExecutor,
+    sourceId: string,
+    lock = false,
+  ) {
+    const source = await readSource(executor, sourceId, actor, lock);
+    if (!source)
+      throw new IngestionError(
+        "source_not_found",
+        `source not found: ${sourceId}`,
+      );
+    return source;
+  }
+
+  async function enqueueDocument(
+    input: SubmitDocumentInput,
+  ): Promise<IngestionJobView> {
+    const { data } = await submission(input);
+    const id = randomUUID();
+    if (resolveSourceFormat(input.filePath).kind === "unsupported") {
+      throw new IngestionError(
+        "invalid_request",
+        "unsupported file type for background ingestion",
+      );
+    }
+    const saved = await saveSnapshot(snapshotRoot, id, input.filePath);
+    try {
+      return await db.transaction(async (tx) => {
+        await requireSource(tx, data.sourceId, true);
+        const { baseDocumentId } = await checkWriteConflicts(tx, {
+          ...data,
+          contentHash: saved.contentHash,
+        });
+        await tx.insert(ingestionJobs).values({
+          id,
+          tenantId: data.tenantId,
+          sourceId: data.sourceId,
+          acl: data.aclTags,
+          snapshot: { ...saved, title: data.title, baseDocumentId },
+        });
+        const job = await readJob(tx, id, actor);
+        if (!job) throw new AccessError("forbidden");
+        return job;
+      });
+    } catch (error) {
+      // A connection failure during COMMIT need not mean rollback.
+      const [inserted] = await db
+        .select({ id: ingestionJobs.id })
+        .from(ingestionJobs)
+        .where(eq(ingestionJobs.id, id));
+      if (!inserted) await removeSnapshot(snapshotRoot, id, saved.extension);
+      throw error;
+    }
+  }
+
   async function submitDocument(
     input: SubmitDocumentInput,
   ): Promise<IngestionJobView> {
-    requireUuid(input.sourceId, "sourceId");
-    requireRole(actor, "editor");
-    const { tenantId } = authorizedScope(actor, input);
-    const source = await readSource(db, input.sourceId, actor);
-    if (!source) {
-      throw new IngestionError(
-        "source_not_found",
-        `source not found: ${input.sourceId}`,
-      );
-    }
-    const title = input.title ?? path.basename(input.filePath);
-    const aclTags = [...new Set(input.aclTags ?? source.acl)];
-    const [createdJob] = await db
-      .insert(ingestionJobs)
-      .values({
-        sourceId: input.sourceId,
-        tenantId,
-        acl: aclTags,
-        status: "PENDING",
-      })
-      .returning({ id: ingestionJobs.id });
-    if (!createdJob) {
-      throw new Error("failed to create ingestion job");
-    }
-    const jobId = createdJob.id;
-    let mirrorText: string | null = null;
-    let persisted: PersistVersionResult | null = null;
+    const { data, source } = await submission(input);
+    const jobId = randomUUID();
+    await db.insert(ingestionJobs).values({
+      id: jobId,
+      sourceId: data.sourceId,
+      tenantId: data.tenantId,
+      acl: data.aclTags,
+    });
     try {
       await setJobStatus(db, jobId, "PARSING");
-      const profile = indexer.profile(source.extractHyperedge);
-      checkSourceProfile(source, profile);
-      const contentHash = await sha256File(input.filePath);
-      const reusableDocumentId = await checkWriteConflicts(db, {
-        sourceId: input.sourceId,
-        title,
-        contentHash,
-        tenantId,
-        aclTags,
+      await execute({
+        ...data,
+        source,
+        jobId,
+        requestId: randomUUID(),
+        filePath: input.filePath,
+        contentHash: await sha256File(input.filePath),
       });
-      // An unbound source may have acquired a different profile during hashing.
-      if (source.indexProfile !== null && reusableDocumentId) {
-        await markJobReady(db, jobId, reusableDocumentId);
-        return await requireJob(jobId);
-      }
-      const format = resolveSourceFormat(input.filePath);
-      const parsed = await parseEvidence(
-        format,
-        input.filePath,
-        title,
-        contentHash,
-      );
-      await setJobStatus(db, jobId, "INDEXING");
-      const evidence = withDocumentIdentity(
-        parsed.evidence,
-        title,
-        contentHash,
-      );
-      if (parsed.mirrorText !== null) {
-        validateMirrorPath({
-          mirrorRoot,
-          sourceId: input.sourceId,
-          relativePath: title,
-        });
-      }
-      const prepared = await indexer.prepare({
-        sourceId: input.sourceId,
-        tenantId,
-        aclTags,
-        evidence,
-        extractHyperedge: source.extractHyperedge,
-      });
-      if (prepared.chunks.length === 0) {
-        throw new IngestionFailure(
-          "no_indexable_content",
-          "document produced no indexable chunks",
-        );
-      }
-      mirrorText = parsed.mirrorText;
-      persisted = await persistVersion({
-        sourceId: input.sourceId,
-        tenantId,
-        aclTags,
-        title,
-        contentHash,
-        mediaType: evidence.documentMeta.mediaType,
-        parserEngine: evidence.documentMeta.parserEngine,
-        profile,
-        prepared,
-      });
-      if (mirrorText !== null && persisted.createdNewDocument) {
-        await writeMirrorFile({
-          mirrorRoot,
-          sourceId: input.sourceId,
-          relativePath: title,
-          content: mirrorText,
-        });
-      }
     } catch (error) {
-      const failure = toIngestionFailure(error);
-      if (persisted) {
-        await compensateFailedVersion(jobId, persisted, failure);
-      } else {
-        await markJobFailed(db, jobId, failure);
-      }
+      await markJobFailed(db, jobId, toIngestionFailure(error));
       if (error instanceof AccessError) throw error;
-      return await requireJob(jobId);
     }
-    if (!persisted) {
-      throw new Error("indexing did not produce a document");
+    return requireJob(jobId);
+  }
+
+  async function runNextJob(): Promise<IngestionJobView | null> {
+    requireRole(actor, "editor");
+    await cleanupFinished(db, actor, snapshotRoot);
+    const claim = await claimNext(db, actor);
+    if (!claim) return null;
+    const { snapshot, id: jobId, sourceId, tenantId } = claim;
+    const requestId = randomUUID();
+    const started = Date.now();
+    dependencies.trace?.({
+      jobId,
+      requestId,
+      attempt: claim.attempts,
+      stage: claim.stagedDocumentId ? "resume" : "claim",
+      durationMs: 0,
+    });
+    try {
+      await withHeartbeat(db, claim, async () => {
+        try {
+          if (!claim.stagedDocumentId && claim.attempts > 3) {
+            throw new IngestionFailure(
+              "attempts_exhausted",
+              "ingestion recovery limit reached",
+            );
+          }
+          const source = await requireSource(db, sourceId);
+          const filePath = await verifiedSnapshot(
+            snapshotRoot,
+            jobId,
+            snapshot.extension,
+            snapshot.contentHash,
+          );
+          await execute({
+            claim,
+            source,
+            sourceId,
+            tenantId,
+            jobId,
+            requestId,
+            filePath,
+            aclTags: claim.acl,
+            title: snapshot.title,
+            contentHash: snapshot.contentHash,
+          });
+        } catch (error) {
+          if (error instanceof LeaseLost) throw error;
+          await db.transaction(async (tx) => {
+            const { stagedDocumentId } = await lockClaim(tx, claim);
+            if (stagedDocumentId) await discardStage(tx, stagedDocumentId);
+            // External errors can contain file paths or provider payloads.
+            const { code } = toIngestionFailure(error);
+            const safeCode = /^[a-z0-9_]{1,64}$/.test(code)
+              ? code
+              : "ingestion_failed";
+            await markJobFailed(
+              tx,
+              jobId,
+              new IngestionFailure(safeCode, safeCode),
+            );
+          });
+        }
+      });
+    } catch (error) {
+      if (!(error instanceof LeaseLost)) throw error;
+      dependencies.trace?.({
+        jobId,
+        requestId,
+        attempt: claim.attempts,
+        stage: "lease_lost",
+        durationMs: Date.now() - started,
+      });
+      return getJob(jobId);
     }
-    await markJobReady(db, jobId, persisted.newDocumentId);
-    return await requireJob(jobId);
+    const result = await requireJob(jobId);
+    dependencies.trace?.({
+      jobId,
+      requestId,
+      attempt: claim.attempts,
+      stage: result.status,
+      durationMs: Date.now() - started,
+      ...(result.errorCode ? { errorCode: result.errorCode } : {}),
+    });
+    await releaseSnapshot(db, snapshotRoot, jobId, snapshot.extension);
+    return result;
+  }
+
+  async function execute(input: Execution) {
+    const {
+      claim,
+      jobId,
+      source,
+      filePath,
+      title,
+      sourceId,
+      contentHash,
+      requestId,
+    } = input;
+    let started = Date.now();
+    function trace(stage: string) {
+      const now = Date.now();
+      if (claim)
+        dependencies.trace?.({
+          jobId,
+          requestId,
+          attempt: claim.attempts,
+          stage,
+          durationMs: now - started,
+        });
+      started = now;
+    }
+    const format = resolveSourceFormat(filePath);
+    if (claim?.stagedDocumentId) {
+      const { mirrorText } = await parseEvidence(
+        format,
+        filePath,
+        title,
+        contentHash,
+        requestId,
+      );
+      if (mirrorText === null)
+        throw new IngestionFailure("invalid_stage", "missing text for mirror");
+      await publishStage(input, claim, mirrorText);
+      trace("publish");
+      return;
+    }
+
+    const profile = indexer.profile(source.extractHyperedge);
+    checkSourceProfile(source, profile);
+    const { reusableId, baseDocumentId } = await checkWriteConflicts(db, input);
+    if (claim && !reusableId) requireBase(claim, baseDocumentId);
+    if (source.indexProfile !== null && reusableId) {
+      const reused = await db.transaction(async (tx) => {
+        const current = await requireSource(tx, sourceId, true);
+        if (claim) await lockClaim(tx, claim);
+        checkSourceProfile(current, profile);
+        const match = await checkWriteConflicts(tx, input);
+        if (!match.reusableId) return false;
+        await markJobReady(tx, jobId, match.reusableId);
+        return true;
+      });
+      if (reused) return;
+    }
+    const parsed = await parseEvidence(
+      format,
+      filePath,
+      title,
+      contentHash,
+      requestId,
+    );
+    trace("parse");
+    if (claim) await beginIndexing(db, claim);
+    else await setJobStatus(db, jobId, "INDEXING");
+    const evidence = withDocumentIdentity(parsed.evidence, title, contentHash);
+    if (parsed.mirrorText !== null)
+      validateMirrorPath({ mirrorRoot, sourceId, relativePath: title });
+    const prepared = await indexer.prepare({
+      sourceId,
+      tenantId: input.tenantId,
+      aclTags: input.aclTags,
+      evidence,
+      extractHyperedge: source.extractHyperedge,
+    });
+    if (prepared.chunks.length === 0)
+      throw new IngestionFailure(
+        "no_indexable_content",
+        "document produced no indexable chunks",
+      );
+    trace("index");
+    const staged = await persistVersion(
+      input,
+      profile,
+      evidence,
+      prepared,
+      parsed.mirrorText,
+    );
+    trace("persist");
+    if (staged && claim && parsed.mirrorText !== null) {
+      await publishStage(input, claim, parsed.mirrorText);
+      trace("publish");
+    }
   }
 
   async function getJob(jobId: string): Promise<IngestionJobView | null> {
@@ -387,7 +567,9 @@ export function createIngestionService(
           eq(documents.tenantId, tenantId),
           aclVisible(documents.acl, aclTags),
           ...(input.includeInactive === true
-            ? []
+            ? [
+                sql`not exists (select 1 from ingestion_jobs j where j.staged_document_id = ${documents}.id)`,
+              ]
             : [eq(documents.isActive, true)]),
         ),
       )
@@ -402,21 +584,25 @@ export function createIngestionService(
     requireRole(actor, "admin");
     requireUuid(documentId, "documentId");
     await db.transaction(async (tx) => {
-      const [deleted] = await tx
-        .delete(documents)
+      // Serialize deletion with the base-version check and mirror rename.
+      const [source] = await tx
+        .select({ id: sources.id })
+        .from(sources)
+        .innerJoin(documents, eq(documents.sourceId, sources.id))
         .where(
           and(
+            visibleSource(actor),
             eq(documents.id, documentId),
             eq(documents.tenantId, actor.tenantId),
             aclVisible(documents.acl, actor.aclTags),
-            inArray(
-              documents.sourceId,
-              tx
-                .select({ id: sources.id })
-                .from(sources)
-                .where(visibleSource(actor)),
-            ),
           ),
+        )
+        .for("update", { of: sources });
+      if (!source) return;
+      const [deleted] = await tx
+        .delete(documents)
+        .where(
+          and(eq(documents.id, documentId), eq(documents.sourceId, source.id)),
         )
         .returning({
           sourceId: documents.sourceId,
@@ -443,6 +629,7 @@ export function createIngestionService(
     filePath: string,
     title: string,
     contentHash: string,
+    requestId: string,
   ): Promise<{ evidence: EvidenceIR; mirrorText: string | null }> {
     if (format.kind === "unsupported") {
       throw new IngestionFailure(
@@ -451,7 +638,10 @@ export function createIngestionService(
       );
     }
     if (format.kind === "parser") {
-      return { evidence: await parser.parse(filePath), mirrorText: null };
+      return {
+        evidence: await parser.parse(filePath, requestId),
+        mirrorText: null,
+      };
     }
     const evidence = await readDirectTextEvidence({
       filePath,
@@ -462,74 +652,105 @@ export function createIngestionService(
     return { evidence, mirrorText: evidence.segments[0]?.text ?? null };
   }
 
-  async function compensateFailedVersion(
-    jobId: string,
-    persisted: PersistVersionResult,
-    failure: IngestionFailure,
-  ): Promise<void> {
+  async function discardStage(tx: DbTransaction, id: string) {
+    await tx
+      .delete(documents)
+      .where(and(eq(documents.id, id), eq(documents.isActive, false)));
+  }
+
+  async function setActive(tx: DbTransaction, id: string, isActive: boolean) {
+    await tx.update(documents).set({ isActive }).where(eq(documents.id, id));
+    await tx.update(chunks).set({ isActive }).where(eq(chunks.documentId, id));
+    await tx.update(events).set({ isActive }).where(eq(events.documentId, id));
+  }
+
+  async function publishStage(input: Execution, claim: Claim, content: string) {
     await db.transaction(async (tx) => {
-      if (persisted.createdNewDocument) {
-        await tx
-          .delete(documents)
-          .where(eq(documents.id, persisted.newDocumentId));
+      await requireSource(tx, input.sourceId, true);
+      const { stagedDocumentId } = await lockClaim(tx, claim);
+      if (!stagedDocumentId)
+        throw new IngestionFailure("invalid_stage", "missing staging marker");
+      const [stage] = await tx
+        .select({ id: documents.id })
+        .from(documents)
+        .where(
+          and(
+            eq(documents.id, stagedDocumentId),
+            eq(documents.sourceId, input.sourceId),
+            eq(documents.title, input.title),
+            eq(documents.contentHash, input.contentHash),
+            eq(documents.isActive, false),
+          ),
+        )
+        .for("update");
+      if (!stage)
+        throw new IngestionFailure(
+          "stage_deleted",
+          "staged version no longer exists",
+        );
+      const { baseDocumentId, reusableId } = await checkWriteConflicts(
+        tx,
+        input,
+      );
+      if (reusableId) {
+        await discardStage(tx, stage.id);
+        await markJobReady(tx, input.jobId, reusableId);
+        return;
       }
-      if (persisted.previousDocumentId) {
-        const previousDocumentId = persisted.previousDocumentId;
-        await tx
-          .update(documents)
-          .set({ isActive: true })
-          .where(eq(documents.id, previousDocumentId));
-        await tx
-          .update(chunks)
-          .set({ isActive: true })
-          .where(eq(chunks.documentId, previousDocumentId));
-        await tx
-          .update(events)
-          .set({ isActive: true })
-          .where(eq(events.documentId, previousDocumentId));
-      }
-      await markJobFailed(tx, jobId, failure);
+      requireBase(claim, baseDocumentId);
+      if (baseDocumentId) await setActive(tx, baseDocumentId, false);
+      await setActive(tx, stage.id, true);
+      await markJobReady(tx, input.jobId, stage.id);
+      // Rename last, still holding the source and job locks. A crash before
+      // COMMIT leaves the staging marker; replaying the same rename is safe.
+      await writeMirrorFile({
+        mirrorRoot,
+        sourceId: input.sourceId,
+        relativePath: input.title,
+        content,
+      });
     });
   }
 
-  async function persistVersion(input: {
-    sourceId: string;
-    tenantId: string;
-    aclTags: string[];
-    title: string;
-    contentHash: string;
-    mediaType: string;
-    parserEngine: string;
-    profile: IndexProfile;
-    prepared: PreparedIndex;
-  }): Promise<PersistVersionResult> {
-    return await db.transaction(async (tx) => {
-      const source = await readSource(tx, input.sourceId, actor, true);
-      if (!source)
-        throw new IngestionFailure(
-          "source_not_found",
-          "source no longer exists",
-        );
-      checkSourceProfile(source, input.profile);
+  function requireBase(claim: Claim, activeId: string | null) {
+    if (claim.snapshot.baseDocumentId !== activeId) {
+      throw new IngestionFailure(
+        "version_conflict",
+        "active version changed after submission",
+      );
+    }
+  }
+
+  async function persistVersion(
+    input: Execution,
+    profile: IndexProfile,
+    evidence: EvidenceIR,
+    prepared: PreparedIndex,
+    mirrorText: string | null,
+  ): Promise<boolean> {
+    return db.transaction(async (tx) => {
+      const source = await requireSource(tx, input.sourceId, true);
+      if (input.claim) await lockClaim(tx, input.claim);
+      checkSourceProfile(source, profile);
       if (source.indexProfile === null) {
         await tx
           .update(sources)
-          .set({ indexProfile: input.profile })
+          .set({ indexProfile: profile })
           .where(eq(sources.id, input.sourceId));
       }
-      const concurrentDocumentId = await checkWriteConflicts(tx, input);
-      if (concurrentDocumentId) {
-        return {
-          newDocumentId: concurrentDocumentId,
-          previousDocumentId: null,
-          createdNewDocument: false,
-        };
+      const { reusableId, baseDocumentId } = await checkWriteConflicts(
+        tx,
+        input,
+      );
+      if (reusableId) {
+        await markJobReady(tx, input.jobId, reusableId);
+        return false;
       }
-      const sameTitleDocuments = await tx
+      if (input.claim) requireBase(input.claim, baseDocumentId);
+      const stage = Boolean(input.claim && mirrorText !== null);
+      const [previous] = await tx
         .select({
-          id: documents.id,
-          version: documents.version,
-          isActive: documents.isActive,
+          version: sql<number>`coalesce(max(${documents.version}),0)::int`,
         })
         .from(documents)
         .where(
@@ -538,29 +759,7 @@ export function createIngestionService(
             eq(documents.title, input.title),
           ),
         );
-      const activeDocumentIds = sameTitleDocuments
-        .filter((document) => document.isActive)
-        .map((document) => document.id);
-      const previousDocumentId = activeDocumentIds[0] ?? null;
-      const nextVersion =
-        sameTitleDocuments.reduce(
-          (highest, document) => Math.max(highest, document.version),
-          0,
-        ) + 1;
-      if (activeDocumentIds.length > 0) {
-        await tx
-          .update(documents)
-          .set({ isActive: false })
-          .where(inArray(documents.id, activeDocumentIds));
-        await tx
-          .update(chunks)
-          .set({ isActive: false })
-          .where(inArray(chunks.documentId, activeDocumentIds));
-        await tx
-          .update(events)
-          .set({ isActive: false })
-          .where(inArray(events.documentId, activeDocumentIds));
-      }
+      if (!stage && baseDocumentId) await setActive(tx, baseDocumentId, false);
       const [document] = await tx
         .insert(documents)
         .values({
@@ -568,28 +767,38 @@ export function createIngestionService(
           tenantId: input.tenantId,
           acl: input.aclTags,
           title: input.title,
-          mediaType: input.mediaType,
           contentHash: input.contentHash,
-          version: nextVersion,
-          isActive: true,
-          parserEngine: input.parserEngine,
+          mediaType: evidence.documentMeta.mediaType,
+          parserEngine: evidence.documentMeta.parserEngine,
+          version: (previous?.version ?? 0) + 1,
+          isActive: !stage,
         })
         .returning({ id: documents.id });
-      if (!document) {
-        throw new Error("failed to insert document");
-      }
+      if (!document) throw new Error("failed to insert document");
       await indexer.persist(tx, {
         documentId: document.id,
         sourceId: input.sourceId,
         tenantId: input.tenantId,
         aclTags: input.aclTags,
-        prepared: input.prepared,
+        prepared,
+        isActive: !stage,
       });
-      return {
-        newDocumentId: document.id,
-        previousDocumentId,
-        createdNewDocument: true,
-      };
+      if (stage) {
+        await tx
+          .update(ingestionJobs)
+          .set({ stagedDocumentId: document.id })
+          .where(eq(ingestionJobs.id, input.jobId));
+      } else {
+        await markJobReady(tx, input.jobId, document.id);
+        if (mirrorText !== null)
+          await writeMirrorFile({
+            mirrorRoot,
+            sourceId: input.sourceId,
+            relativePath: input.title,
+            content: mirrorText,
+          });
+      }
+      return stage;
     });
   }
 
@@ -604,6 +813,8 @@ export function createIngestionService(
   return {
     checkIndexProfile,
     submitDocument,
+    enqueueDocument,
+    runNextJob,
     getJob,
     deleteDocument,
     listSources,
@@ -659,53 +870,6 @@ function requireUuid(value: string, field: string): void {
   }
 }
 
-async function readJob(
-  executor: QueryExecutor,
-  jobId: string,
-  actor: Principal,
-): Promise<IngestionJobView | null> {
-  const [job] = await executor
-    .select({
-      id: ingestionJobs.id,
-      documentId: ingestionJobs.documentId,
-      sourceId: ingestionJobs.sourceId,
-      status: ingestionJobs.status,
-      errorCode: ingestionJobs.errorCode,
-      errorMessage: ingestionJobs.errorMessage,
-    })
-    .from(ingestionJobs)
-    .innerJoin(sources, eq(sources.id, ingestionJobs.sourceId))
-    .leftJoin(documents, eq(documents.id, ingestionJobs.documentId))
-    .where(
-      and(
-        eq(ingestionJobs.id, jobId),
-        visibleSource(actor),
-        eq(ingestionJobs.tenantId, actor.tenantId),
-        aclVisible(ingestionJobs.acl, actor.aclTags),
-        or(
-          sql`${ingestionJobs.documentId} is null`,
-          and(
-            eq(documents.sourceId, sources.id),
-            eq(documents.tenantId, actor.tenantId),
-            aclVisible(documents.acl, actor.aclTags),
-          ),
-        ),
-      ),
-    )
-    .limit(1);
-  if (!job) {
-    return null;
-  }
-  return {
-    jobId: job.id,
-    documentId: job.documentId,
-    sourceId: job.sourceId,
-    status: job.status,
-    errorCode: job.errorCode,
-    errorMessage: job.errorMessage,
-  };
-}
-
 // Both uniqueness constraints span an entire source. Filtering out hidden
 // rows here would allow a writer to retire them or reuse their IDs.
 async function checkWriteConflicts(
@@ -717,11 +881,12 @@ async function checkWriteConflicts(
     tenantId: string;
     aclTags: string[];
   },
-): Promise<string | null> {
+) {
   const matches = await executor
     .select({
       id: documents.id,
       hash: documents.contentHash,
+      title: documents.title,
       tenantId: documents.tenantId,
       acl: documents.acl,
     })
@@ -746,91 +911,12 @@ async function checkWriteConflicts(
       throw new AccessError("forbidden");
     }
   }
-  return matches.find((row) => row.hash === input.contentHash)?.id ?? null;
-}
-
-async function setJobStatus(
-  executor: QueryExecutor,
-  jobId: string,
-  next: IngestionJobStatus,
-): Promise<void> {
-  const current = await readJobStatus(executor, jobId);
-  assertTransition(current, next);
-  await executor
-    .update(ingestionJobs)
-    .set({ status: next, updatedAt: new Date() })
-    .where(eq(ingestionJobs.id, jobId));
-}
-
-async function markJobReady(
-  executor: QueryExecutor,
-  jobId: string,
-  documentId: string,
-): Promise<void> {
-  const current = await readJobStatus(executor, jobId);
-  assertTransition(current, "READY");
-  await executor
-    .update(ingestionJobs)
-    .set({
-      status: "READY",
-      documentId,
-      errorCode: null,
-      errorMessage: null,
-      updatedAt: new Date(),
-    })
-    .where(eq(ingestionJobs.id, jobId));
-}
-
-async function markJobFailed(
-  executor: QueryExecutor,
-  jobId: string,
-  failure: IngestionFailure,
-): Promise<void> {
-  const current = await readJobStatus(executor, jobId);
-  if (current === "READY" || current === "FAILED") {
-    return;
-  }
-  await executor
-    .update(ingestionJobs)
-    .set({
-      status: "FAILED",
-      errorCode: failure.code,
-      errorMessage: failure.message.slice(0, MAX_ERROR_MESSAGE_LENGTH),
-      updatedAt: new Date(),
-    })
-    .where(eq(ingestionJobs.id, jobId));
-}
-
-async function readJobStatus(
-  executor: QueryExecutor,
-  jobId: string,
-): Promise<IngestionJobStatus> {
-  const [job] = await executor
-    .select({ status: ingestionJobs.status })
-    .from(ingestionJobs)
-    .where(eq(ingestionJobs.id, jobId))
-    .limit(1);
-  if (!job) {
-    throw new Error(`ingestion job not found: ${jobId}`);
-  }
-  return job.status;
-}
-
-function assertTransition(
-  current: IngestionJobStatus,
-  next: IngestionJobStatus,
-): void {
-  if (!JOB_TRANSITIONS[current].includes(next)) {
-    throw new Error(`illegal ingestion job transition: ${current} -> ${next}`);
-  }
-}
-
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk);
-  }
-  return hash.digest("hex");
+  return {
+    reusableId:
+      matches.find((row) => row.hash === input.contentHash)?.id ?? null,
+    baseDocumentId:
+      matches.find((row) => row.title === input.title)?.id ?? null,
+  };
 }
 
 function withDocumentIdentity(

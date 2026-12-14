@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   boolean,
+  index,
   integer,
   jsonb,
   pgEnum,
@@ -58,26 +59,43 @@ export const documents = pgTable("documents", {
     .defaultNow(),
 });
 
-export const ingestionJobs = pgTable("ingestion_jobs", {
-  id: uuid("id").defaultRandom().primaryKey(),
-  documentId: uuid("document_id").references(() => documents.id, {
-    onDelete: "set null",
-  }),
-  sourceId: uuid("source_id")
-    .notNull()
-    .references(() => sources.id, { onDelete: "cascade" }),
-  tenantId: text("tenant_id").notNull().default("default"),
-  acl: text("acl").array().notNull().default(sql`ARRAY[]::text[]`),
-  status: ingestionJobStatusEnum("status").notNull().default("PENDING"),
-  errorCode: text("error_code"),
-  errorMessage: text("error_message"),
-  createdAt: timestamp("created_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-  updatedAt: timestamp("updated_at", { withTimezone: true })
-    .notNull()
-    .defaultNow(),
-});
+export const ingestionJobs = pgTable(
+  "ingestion_jobs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    documentId: uuid("document_id").references(() => documents.id, {
+      onDelete: "set null",
+    }),
+    sourceId: uuid("source_id")
+      .notNull()
+      .references(() => sources.id, { onDelete: "cascade" }),
+    tenantId: text("tenant_id").notNull().default("default"),
+    acl: text("acl").array().notNull().default(sql`ARRAY[]::text[]`),
+    status: ingestionJobStatusEnum("status").notNull().default("PENDING"),
+    snapshot: jsonb("snapshot").$type<{
+      title: string;
+      extension: string;
+      contentHash: string;
+      baseDocumentId: string | null;
+    }>(),
+    stagedDocumentId: uuid("staged_document_id"),
+    attempts: integer("attempts").notNull().default(0),
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
+    errorCode: text("error_code"),
+    errorMessage: text("error_message"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("ingestion_jobs_queue_idx")
+      .on(table.tenantId, table.createdAt, table.id)
+      .where(sql`${table.snapshot} is not null`),
+  ],
+);
 
 export const chunks = pgTable("chunks", {
   id: uuid("id").defaultRandom().primaryKey(),

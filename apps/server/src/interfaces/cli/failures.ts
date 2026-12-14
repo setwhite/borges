@@ -40,6 +40,13 @@ export class CliConfirmationRequired extends Error {
   }
 }
 
+export class CliJobNotFound extends Error {
+  constructor(jobId: string) {
+    super(`ingestion job not found: ${jobId}`);
+    this.name = "CliJobNotFound";
+  }
+}
+
 type CliDomainErrorCode =
   | AccessError["code"]
   | RetrievalErrorCode
@@ -78,6 +85,9 @@ export function failureFromError(
   if (error instanceof CliConfirmationRequired) {
     return confirmationFailure(error.retryArgv);
   }
+  if (error instanceof CliJobNotFound) {
+    return jobNotFoundFailure(error.message);
+  }
   const mapped = toInterfaceError(error);
   const exitCode = exitCodeFor(mapped.code);
   const retryable =
@@ -111,6 +121,18 @@ export function usageFailure(
         code === "invalid_argument"
           ? "Fix the arguments and retry; run `borges <command> --help` for usage."
           : "Run `borges --help` to list the available commands.",
+    },
+  };
+}
+
+function jobNotFoundFailure(message: string): CliFailure {
+  return {
+    exitCode: EXIT_CODES.notFound,
+    error: {
+      code: "job_not_found",
+      message,
+      retryable: false,
+      hint: "Check the job id printed by `borges ingest`.",
     },
   };
 }
