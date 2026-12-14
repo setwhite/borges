@@ -11,6 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { and, eq, sql } from "drizzle-orm";
 import type { AskResponse } from "../src/agent/index.js";
+import { requireMaintenanceKey } from "../src/contracts/access.js";
 import type { IngestionJobView } from "../src/ingestion/index.js";
 import type { SearchHit } from "../src/retrieval/index.js";
 import { createAppRuntime } from "../src/runtime.js";
@@ -87,6 +88,7 @@ await main();
 
 async function main(): Promise<void> {
   loadDotEnv();
+  requireMaintenanceKey(process.env);
   const health = await preflight();
   const failures: string[] = [];
 
@@ -502,7 +504,10 @@ async function compareEntryPoints(input: {
 
   const httpResponse = await fetch(`${input.httpBaseUrl}/ask`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${input.env.BORGES_API_KEY}`,
+    },
     body: JSON.stringify(askBody),
   });
   if (!httpResponse.ok) {

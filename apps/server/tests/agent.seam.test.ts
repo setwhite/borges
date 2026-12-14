@@ -129,6 +129,7 @@ async function seedKnowledgeBase(): Promise<KnowledgeBase> {
   await writeFile(filePath, FILE_CONTENT, "utf8");
   const embedding = new TokenEmbeddingProvider();
   const ingestion = createIngestionService({
+    actor: { tenantId: "default", role: "editor", aclTags: [] },
     db,
     mirrorRoot,
     indexer: createDocumentIndexer({

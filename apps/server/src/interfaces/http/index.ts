@@ -3,13 +3,15 @@ import Fastify, {
   type FastifyBaseLogger,
   type FastifyError,
   type FastifyInstance,
+  type FastifyRequest,
+  type FastifySchema,
 } from "fastify";
 import type { AskRequest } from "../../agent/index.js";
+import { AccessError } from "../../contracts/access.js";
 import type {
   CreateSourceInput,
   ListDocumentsInput,
   SourceFilter,
-  SubmitDocumentInput,
 } from "../../ingestion/index.js";
 import type { RetrievalMode } from "../../retrieval/index.js";
 import type { InterfaceDependencies } from "../dependencies.js";
@@ -17,21 +19,13 @@ import { toInterfaceError } from "../errors.js";
 import { MAX_TOP_K, MIN_TOP_K, buildSearchRequest } from "../searchRequest.js";
 
 export interface HttpAppOptions {
-  deps: InterfaceDependencies;
+  authenticate: (apiKey: string | undefined) => InterfaceDependencies;
   loggerInstance?: FastifyBaseLogger;
 }
 
 interface SourceQuery {
   tenantId?: string;
   aclTags?: string | string[];
-}
-
-interface SubmitDocumentBody {
-  sourceId: string;
-  filePath: string;
-  title?: string;
-  tenantId?: string;
-  aclTags?: string[];
 }
 
 interface JobParams {
@@ -79,6 +73,13 @@ const AJV_OPTIONS = {
   customOptions: { coerceTypes: false, removeAdditional: false },
 } as const;
 
+const WWW_AUTHENTICATE = 'Bearer realm="borges"';
+
+const BEARER_TOKEN_PATTERN = /^Bearer +([A-Za-z0-9._~+/-]+=*)$/i;
+
+// Fastify's schema type omits the OpenAPI-only fields @fastify/swagger merges.
+const publicOperationSchema = { security: [] } as unknown as FastifySchema;
+
 const aclTagsSchema = {
   type: "array",
   items: { type: "string", minLength: 1 },
@@ -93,19 +94,6 @@ const sourceQuerySchema = {
   properties: {
     tenantId: { type: "string", minLength: 1 },
     aclTags: aclTagsQuerySchema,
-  },
-  additionalProperties: false,
-} as const;
-
-const submitDocumentSchema = {
-  type: "object",
-  required: ["sourceId", "filePath"],
-  properties: {
-    sourceId: { type: "string", minLength: 1 },
-    filePath: { type: "string", minLength: 1 },
-    title: { type: "string", minLength: 1 },
-    tenantId: { type: "string", minLength: 1 },
-    aclTags: aclTagsSchema,
   },
   additionalProperties: false,
 } as const;
@@ -175,6 +163,15 @@ export async function createHttpApp(
         ajv: AJV_OPTIONS,
       })
     : Fastify({ logger: false, ajv: AJV_OPTIONS });
+  const depsByRequest = new WeakMap<FastifyRequest, InterfaceDependencies>();
+  const requestDeps = (request: FastifyRequest): InterfaceDependencies => {
+    const deps = depsByRequest.get(request);
+    if (deps === undefined) {
+      throw new AccessError("unauthenticated");
+    }
+    return deps;
+  };
+
   await app.register(fastifySwagger, {
     openapi: {
       info: {
@@ -183,6 +180,12 @@ export async function createHttpApp(
           "Thin HTTP shell over the ingestion, retrieval and agent seams.",
         version: "0.1.0",
       },
+      components: {
+        securitySchemes: {
+          bearerAuth: { type: "http", scheme: "bearer" },
+        },
+      },
+      security: [{ bearerAuth: [] }],
     },
   });
 
@@ -190,6 +193,9 @@ export async function createHttpApp(
     const mapped = toInterfaceError(error);
     if (mapped.status >= 500) {
       request.log.error({ err: error }, "request failed");
+    }
+    if (mapped.status === 401) {
+      reply.header("www-authenticate", WWW_AUTHENTICATE);
     }
     return reply
       .status(mapped.status)
@@ -205,17 +211,31 @@ export async function createHttpApp(
     }),
   );
 
+  // Credentials are resolved before body parsing, so unauthenticated callers
+  // never reach validation, handlers or domain services.
+  app.addHook("onRequest", async (request) => {
+    if (isPublicHealthCheck(request)) {
+      return;
+    }
+    depsByRequest.set(
+      request,
+      options.authenticate(bearerToken(request.headers.authorization)),
+    );
+  });
+
   app.get("/openapi.json", { schema: { hide: true } }, async () =>
     app.swagger(),
   );
 
-  app.get("/health", async () => ({ status: "ok" }));
+  app.get("/health", { schema: publicOperationSchema }, async () => ({
+    status: "ok",
+  }));
 
   app.get<{ Querystring: SourceQuery }>(
     "/sources",
     { schema: { querystring: sourceQuerySchema } },
     async (request) =>
-      await options.deps.ingestion.listSources(
+      await requestDeps(request).ingestion.listSources(
         sourceFilter(request.query.tenantId, request.query.aclTags),
       ),
   );
@@ -227,7 +247,7 @@ export async function createHttpApp(
       reply
         .status(201)
         .send(
-          await options.deps.ingestion.createSource(
+          await requestDeps(request).ingestion.createSource(
             createSourceInput(request.body),
           ),
         ),
@@ -237,22 +257,15 @@ export async function createHttpApp(
     "/sources/:sourceId/documents",
     { schema: { querystring: documentsQuerySchema } },
     async (request) =>
-      await options.deps.ingestion.listDocuments(
+      await requestDeps(request).ingestion.listDocuments(
         listDocumentsInput(request.params.sourceId, request.query),
       ),
   );
 
-  app.post<{ Body: SubmitDocumentBody }>(
-    "/documents",
-    { schema: { body: submitDocumentSchema } },
-    async (request) =>
-      await options.deps.ingestion.submitDocument(
-        submitDocumentInput(request.body),
-      ),
-  );
-
   app.get<{ Params: JobParams }>("/jobs/:jobId", async (request, reply) => {
-    const job = await options.deps.ingestion.getJob(request.params.jobId);
+    const job = await requestDeps(request).ingestion.getJob(
+      request.params.jobId,
+    );
     if (!job) {
       return reply.status(404).send({
         error: {
@@ -267,7 +280,9 @@ export async function createHttpApp(
   app.delete<{ Params: DocumentParams }>(
     "/documents/:documentId",
     async (request, reply) => {
-      await options.deps.ingestion.deleteDocument(request.params.documentId);
+      await requestDeps(request).ingestion.deleteDocument(
+        request.params.documentId,
+      );
       return reply.status(204).send();
     },
   );
@@ -276,16 +291,38 @@ export async function createHttpApp(
     "/search",
     { schema: { body: searchSchema } },
     async (request) =>
-      await options.deps.retrieval.search(buildSearchRequest(request.body)),
+      await requestDeps(request).retrieval.search(
+        buildSearchRequest(request.body),
+      ),
   );
 
   app.post<{ Body: AskBody }>(
     "/ask",
     { schema: { body: askSchema } },
-    async (request) => await options.deps.agent.ask(askRequest(request.body)),
+    async (request) =>
+      await requestDeps(request).agent.ask(askRequest(request.body)),
   );
 
   return app;
+}
+
+function bearerToken(header: string | undefined): string {
+  const match =
+    typeof header === "string" ? BEARER_TOKEN_PATTERN.exec(header) : null;
+  const token = match?.[1];
+  if (token === undefined) {
+    throw new AccessError("unauthenticated");
+  }
+  return token;
+}
+
+function isPublicHealthCheck(request: FastifyRequest): boolean {
+  if (request.method !== "GET") {
+    return false;
+  }
+  const url = request.raw.url ?? request.url;
+  const queryStart = url.indexOf("?");
+  return (queryStart === -1 ? url : url.slice(0, queryStart)) === "/health";
 }
 
 function sourceFilter(
@@ -319,16 +356,6 @@ function listDocumentsInput(
     sourceId,
     ...sourceFilter(query.tenantId, query.aclTags),
     ...(query.includeInactive === "true" ? { includeInactive: true } : {}),
-  };
-}
-
-function submitDocumentInput(body: SubmitDocumentBody): SubmitDocumentInput {
-  return {
-    sourceId: body.sourceId,
-    filePath: body.filePath,
-    ...(body.title === undefined ? {} : { title: body.title }),
-    ...(body.tenantId === undefined ? {} : { tenantId: body.tenantId }),
-    ...(body.aclTags === undefined ? {} : { aclTags: body.aclTags }),
   };
 }
 

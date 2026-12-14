@@ -3,6 +3,7 @@ import {
   type EmbeddingIdentity,
   requireCompatibleIndex,
 } from "../contracts/index-profile.js";
+import { aclVisible } from "../storage/access.js";
 import type { DbClient, DbTransaction } from "../storage/db.js";
 
 const DEFAULT_TENANT_ID = "default";
@@ -61,7 +62,7 @@ export function scopePredicate(
     [
       sql`${column("tenant_id")} = ${scope.tenantId}`,
       ...activeOnly,
-      sql`(${column("acl")} && ${textList(scope.aclTags)} or cardinality(${column("acl")}) = 0)`,
+      aclVisible(column("acl"), scope.aclTags),
       sql`${column(options.sourceIdColumn ?? "source_id")} = ANY(${uuidList(scope.sourceIds)})`,
     ],
     sql` and `,

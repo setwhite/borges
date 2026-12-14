@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import type { Principal } from "../src/contracts/access.js";
 import type { EvidenceIR } from "../src/contracts/evidence-ir.js";
 import { embeddingIdentity } from "../src/contracts/index-profile.js";
 import {
@@ -109,6 +110,7 @@ class RejectingParser implements ParserWorker {
 }
 
 interface ServiceOverrides {
+  actor?: Principal;
   embedding?: EmbeddingProvider;
   extractor?: HyperedgeExtractor;
   parser?: ParserWorker;
@@ -125,6 +127,11 @@ function createService(overrides: ServiceOverrides = {}): IngestionSeam {
       chunker: { maxChars: 600 },
     });
   return createIngestionService({
+    actor: overrides.actor ?? {
+      role: "admin",
+      tenantId: "default",
+      aclTags: [],
+    },
     db,
     mirrorRoot: overrides.mirrorRoot ?? mirrorRoot,
     parser: overrides.parser ?? new RejectingParser(),
@@ -401,6 +408,43 @@ describe("IngestionSeam", () => {
     );
   });
 
+  it("rechecks document ACLs when a restricted version wins a concurrent first write", async () => {
+    const sourceId = await createSource();
+    const dir = await createCaseDirectory();
+    const first = await writeCaseFile(dir, "first.md", "restricted");
+    const second = await writeCaseFile(dir, "second.md", "replacement");
+    const title = "policy.md";
+    const winner = createService({
+      actor: { tenantId: "default", role: "editor", aclTags: ["legal"] },
+    });
+    const provider = new CountingEmbeddingProvider();
+    const loser = createService({
+      embedding: {
+        identity: provider.identity,
+        embed: async (texts) => {
+          const job = await winner.submitDocument({
+            sourceId,
+            title,
+            filePath: first,
+            aclTags: ["legal"],
+          });
+          expect(job.status).toBe("READY");
+          return provider.embed(texts);
+        },
+      },
+    });
+    await expect(
+      loser.submitDocument({ sourceId, title, filePath: second }),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    expect(await loser.listDocuments({ sourceId })).toEqual([]);
+    expect(
+      await winner.listDocuments({ sourceId, includeInactive: true }),
+    ).toMatchObject([{ version: 1, isActive: true }]);
+    expect(await readFile(path.join(mirrorRoot, sourceId, title), "utf8")).toBe(
+      "restricted",
+    );
+  });
+
   it("rolls back the first profile binding when index persistence fails", async () => {
     const sourceId = await createSource();
     const filePath = await writeCaseFile(
@@ -442,6 +486,7 @@ describe("IngestionSeam", () => {
       (await service.submitDocument({ sourceId: a, filePath })).status,
     ).toBe("READY");
     const other = createService({
+      actor: { role: "admin", tenantId: "default", aclTags: ["private"] },
       embedding: new CountingEmbeddingProvider("other"),
     });
     expect(
@@ -920,34 +965,36 @@ describe("IngestionSeam", () => {
       },
     ]);
     createdSourceIds.push(financeSourceId, legalSourceId, otherTenantSourceId);
-    const service = createService();
     const created = new Set([
       publicSourceId,
       financeSourceId,
       legalSourceId,
       otherTenantSourceId,
     ]);
-    const visibleIds = async (filter?: {
-      tenantId?: string;
-      aclTags?: string[];
-    }) =>
-      (await service.listSources(filter))
+    const visibleIds = async (tenantId: string, aclTags: string[] = []) =>
+      (
+        await createService({
+          actor: { tenantId, aclTags, role: "reader" },
+        }).listSources()
+      )
         .map((source) => source.sourceId)
-        .filter((sourceId) => created.has(sourceId))
-        .sort();
+        .filter((id) => created.has(id));
 
-    expect(await visibleIds()).toEqual([publicSourceId]);
-    expect(
-      await visibleIds({ tenantId: "acme", aclTags: ["finance"] }),
-    ).toEqual([financeSourceId]);
-    // An empty tag list keeps retrieval's public-only rule: acl-protected
-    // sources stay hidden until the caller presents a matching tag.
-    expect(await visibleIds({ tenantId: "acme" })).toEqual([]);
-    expect(
-      await visibleIds({ tenantId: "other", aclTags: ["finance"] }),
-    ).toEqual([otherTenantSourceId]);
-    expect(await visibleIds({ tenantId: "missing" })).toEqual([]);
+    expect(await visibleIds("default")).toEqual([publicSourceId]);
+    expect(await visibleIds("acme", ["finance"])).toEqual([financeSourceId]);
+    expect(await visibleIds("acme")).toEqual([]);
+    expect(await visibleIds("other", ["finance"])).toEqual([
+      otherTenantSourceId,
+    ]);
+    expect(await visibleIds("missing")).toEqual([]);
 
+    const service = createService({
+      actor: {
+        role: "reader",
+        tenantId: "acme",
+        aclTags: ["finance", "legal"],
+      },
+    });
     const [finance] = await service.listSources({
       tenantId: "acme",
       aclTags: ["finance"],
@@ -1067,7 +1114,6 @@ describe("IngestionSeam", () => {
 
     const created = await service.createSource({
       name: "  Handbook  ",
-      tenantId: "   ",
     });
     createdSourceIds.push(created.sourceId);
 
@@ -1082,7 +1128,9 @@ describe("IngestionSeam", () => {
   });
 
   it("creates a source with a custom tenant, deduped acl tags and hyperedge extraction", async () => {
-    const service = createService();
+    const service = createService({
+      actor: { role: "admin", tenantId: "acme", aclTags: ["finance", "legal"] },
+    });
 
     const created = await service.createSource({
       name: "finance",
@@ -1146,9 +1194,11 @@ describe("IngestionSeam", () => {
     ).rejects.toMatchObject({ code: "source_not_found" });
     await expect(
       service.listDocuments({ sourceId: financeSourceId, tenantId: "acme" }),
-    ).rejects.toMatchObject({ code: "source_not_found" });
+    ).rejects.toMatchObject({ code: "forbidden" });
     expect(
-      await service.listDocuments({
+      await createService({
+        actor: { role: "reader", tenantId: "acme", aclTags: ["finance"] },
+      }).listDocuments({
         sourceId: financeSourceId,
         tenantId: "acme",
         aclTags: ["finance"],
@@ -1214,7 +1264,9 @@ describe("IngestionSeam", () => {
   });
 
   it("hides documents whose acl does not match the caller tags", async () => {
-    const service = createService();
+    const service = createService({
+      actor: { role: "admin", tenantId: "default", aclTags: ["secret"] },
+    });
     const source = await service.createSource({ name: "public" });
     createdSourceIds.push(source.sourceId);
     const directory = await createCaseDirectory();
@@ -1231,9 +1283,9 @@ describe("IngestionSeam", () => {
     });
     expect(job.status).toBe("READY");
 
-    expect(await service.listDocuments({ sourceId: source.sourceId })).toEqual(
-      [],
-    );
+    expect(
+      await createService().listDocuments({ sourceId: source.sourceId }),
+    ).toEqual([]);
     expect(
       await service.listDocuments({
         sourceId: source.sourceId,
@@ -1242,7 +1294,7 @@ describe("IngestionSeam", () => {
     ).toHaveLength(1);
   });
 
-  it("hides documents whose tenant does not match the caller tenant", async () => {
+  it("rejects a tenant override instead of creating a foreign document", async () => {
     const service = createService();
     const source = await service.createSource({ name: "shared" });
     createdSourceIds.push(source.sourceId);
@@ -1262,13 +1314,14 @@ describe("IngestionSeam", () => {
       sourceId: source.sourceId,
       filePath: visiblePath,
     });
-    const foreign = await service.submitDocument({
-      sourceId: source.sourceId,
-      filePath: foreignPath,
-      tenantId: "other",
-    });
+    await expect(
+      service.submitDocument({
+        sourceId: source.sourceId,
+        filePath: foreignPath,
+        tenantId: "other",
+      }),
+    ).rejects.toMatchObject({ code: "forbidden" });
     expect(visible.status).toBe("READY");
-    expect(foreign.status).toBe("READY");
 
     expect(
       (await service.listDocuments({ sourceId: source.sourceId })).map(
@@ -1277,6 +1330,6 @@ describe("IngestionSeam", () => {
     ).toEqual([visible.documentId]);
     await expect(
       service.listDocuments({ sourceId: source.sourceId, tenantId: "other" }),
-    ).rejects.toMatchObject({ code: "source_not_found" });
+    ).rejects.toMatchObject({ code: "forbidden" });
   });
 });

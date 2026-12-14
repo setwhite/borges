@@ -11,6 +11,7 @@ import {
   it,
 } from "vitest";
 import type { AskResponse } from "../src/agent/index.js";
+import { AccessError } from "../src/contracts/access.js";
 import {
   type CreateSourceInput,
   type DocumentView,
@@ -153,6 +154,41 @@ const deps: InterfaceDependencies = {
   },
 };
 
+const API_KEY = "dashboard-key";
+const ALT_API_KEY = "reporter-key";
+
+const authCalls: (string | undefined)[] = [];
+const reporterFilters: (SourceFilter | undefined)[] = [];
+
+const reporterSource: SourceView = {
+  ...sourceFixture,
+  sourceId: "1d9e4f17-3b7a-4c48-9a5e-6f0b2c3d4e5f",
+  name: "reporter-handbook",
+  tenantId: "reporter",
+};
+
+const reporterDeps: InterfaceDependencies = {
+  ...deps,
+  ingestion: {
+    ...deps.ingestion,
+    listSources: async (filter) => {
+      reporterFilters.push(filter);
+      return [reporterSource];
+    },
+  },
+};
+
+function authenticate(apiKey: string | undefined): InterfaceDependencies {
+  authCalls.push(apiKey);
+  if (apiKey === API_KEY) {
+    return deps;
+  }
+  if (apiKey === ALT_API_KEY) {
+    return reporterDeps;
+  }
+  throw new AccessError("unauthenticated");
+}
+
 let app: FastifyInstance;
 
 function resetCalls(): void {
@@ -161,42 +197,188 @@ function resetCalls(): void {
   calls.sourceCreates.length = 0;
   calls.documentLists.length = 0;
   calls.searches.length = 0;
+  authCalls.length = 0;
+  reporterFilters.length = 0;
   retrievalError = null;
   ingestionError = null;
 }
 
 beforeAll(async () => {
-  app = await createHttpApp({ deps });
+  app = await createHttpApp({ authenticate });
 });
 
 afterAll(async () => {
   await app.close();
 });
 
+interface InjectOptions {
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  url: string;
+  payload?: string | Record<string, unknown>;
+  headers?: Record<string, string>;
+}
+
+function authorized(options: InjectOptions) {
+  return app.inject({
+    ...options,
+    headers: {
+      authorization: `Bearer ${API_KEY}`,
+      ...(options.headers ?? {}),
+    },
+  });
+}
+
+const WWW_AUTHENTICATE = 'Bearer realm="borges"';
+
 beforeEach(() => {
   resetCalls();
 });
 
 describe("InterfaceSeam HTTP", () => {
-  it("serves an OpenAPI document covering the REST endpoints", async () => {
-    const response = await app.inject({
-      method: "GET",
-      url: "/openapi.json",
-    });
+  it("serves health without credentials and without authenticating", async () => {
+    const response = await app.inject({ method: "GET", url: "/health" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ status: "ok" });
+    expect(authCalls).toEqual([]);
+  });
+
+  it("requires credentials for the OpenAPI document and documents bearer auth", async () => {
+    const denied = await app.inject({ method: "GET", url: "/openapi.json" });
+
+    expect(denied.statusCode).toBe(401);
+    expect(denied.headers["www-authenticate"]).toBe(WWW_AUTHENTICATE);
+    expect(authCalls).toEqual([]);
+
+    const response = await authorized({ method: "GET", url: "/openapi.json" });
 
     expect(response.statusCode).toBe(200);
     const document = response.json() as {
       openapi?: string;
-      paths?: Record<string, unknown>;
+      paths?: Record<string, Record<string, unknown> | undefined>;
+      components?: { securitySchemes?: Record<string, unknown> };
+      security?: unknown;
     };
     expect(document.openapi).toBeTruthy();
     expect(document.paths).toHaveProperty("/sources");
     expect(document.paths).toHaveProperty("/search");
     expect(document.paths).toHaveProperty("/ask");
+    expect(document.paths?.["/documents"]?.post).toBeUndefined();
+    expect(document.components?.securitySchemes).toHaveProperty("bearerAuth");
+    expect(document.components?.securitySchemes?.bearerAuth).toEqual({
+      type: "http",
+      scheme: "bearer",
+    });
+    expect(document.security).toEqual([{ bearerAuth: [] }]);
+    expect(document.paths?.["/health"]?.get).toMatchObject({ security: [] });
+  });
+
+  it("rejects requests without credentials before touching the services", async () => {
+    const response = await app.inject({ method: "GET", url: "/sources" });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.headers["www-authenticate"]).toBe(WWW_AUTHENTICATE);
+    expect(errorOf(response).code).toBe("unauthenticated");
+    expect(authCalls).toEqual([]);
+    expect(calls.sourceFilters).toEqual([]);
+  });
+
+  it("rejects malformed authorization headers without calling authenticate", async () => {
+    const headers = [
+      { authorization: "Basic ZGFzaGJvYXJkLWtleQ==" },
+      { authorization: "Bearer" },
+      { authorization: "Bearer    " },
+      { authorization: API_KEY },
+      { authorization: `Bearer ${API_KEY} ${API_KEY}` },
+      { authorization: `Bearer :${API_KEY}` },
+    ];
+
+    for (const header of headers) {
+      const response = await app.inject({
+        method: "GET",
+        url: "/sources",
+        headers: header,
+      });
+
+      expect(response.statusCode, header.authorization).toBe(401);
+      expect(response.headers["www-authenticate"]).toBe(WWW_AUTHENTICATE);
+      expect(errorOf(response).code).toBe("unauthenticated");
+    }
+    expect(authCalls).toEqual([]);
+    expect(calls.sourceFilters).toEqual([]);
+  });
+
+  it("denies missing or malformed credentials even when the callback permits any key", async () => {
+    const permissive = await createHttpApp({ authenticate: () => deps });
+    try {
+      const rejected = [
+        { method: "GET" as const, url: "/sources" },
+        {
+          method: "GET" as const,
+          url: "/sources",
+          headers: { authorization: "token-without-scheme" },
+        },
+        {
+          method: "GET" as const,
+          url: "/sources",
+          headers: { authorization: "Bearer " },
+        },
+      ];
+
+      for (const options of rejected) {
+        const response = await permissive.inject(options);
+        expect(response.statusCode, JSON.stringify(options)).toBe(401);
+      }
+
+      const allowed = await permissive.inject({
+        method: "GET",
+        url: "/sources",
+        headers: { authorization: "Bearer arbitrary" },
+      });
+      expect(allowed.statusCode).toBe(200);
+    } finally {
+      await permissive.close();
+    }
+  });
+
+  it("maps a rejected credential to 401 and never reads the request body", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/search",
+      headers: {
+        authorization: "Bearer unknown-key",
+        "content-type": "application/json",
+      },
+      payload: '{"query": "revenue",',
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.headers["www-authenticate"]).toBe(WWW_AUTHENTICATE);
+    expect(errorOf(response).code).toBe("unauthenticated");
+    expect(authCalls).toEqual(["unknown-key"]);
+    expect(calls.searches).toEqual([]);
+  });
+
+  it("keeps concurrent identities isolated per request", async () => {
+    const [dashboard, reporter] = await Promise.all([
+      authorized({ method: "GET", url: "/sources?tenantId=default" }),
+      app.inject({
+        method: "GET",
+        url: "/sources?tenantId=reporter",
+        headers: { authorization: `Bearer ${ALT_API_KEY}` },
+      }),
+    ]);
+
+    expect(dashboard.statusCode).toBe(200);
+    expect(dashboard.json()).toEqual([sourceFixture]);
+    expect(reporter.statusCode).toBe(200);
+    expect(reporter.json()).toEqual([reporterSource]);
+    expect(calls.sourceFilters).toEqual([{ tenantId: "default" }]);
+    expect(reporterFilters).toEqual([{ tenantId: "reporter" }]);
   });
 
   it("lists sources through the ingestion seam", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "GET",
       url: "/sources?tenantId=default&aclTags=finance",
     });
@@ -206,10 +388,11 @@ describe("InterfaceSeam HTTP", () => {
     expect(calls.sourceFilters).toEqual([
       { tenantId: "default", aclTags: ["finance"] },
     ]);
+    expect(authCalls).toEqual([API_KEY]);
   });
 
   it("creates a source through the ingestion seam with HTTP 201", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "POST",
       url: "/sources",
       payload: {
@@ -232,8 +415,20 @@ describe("InterfaceSeam HTTP", () => {
     ]);
   });
 
+  it("no longer exposes POST /documents", async () => {
+    const response = await authorized({
+      method: "POST",
+      url: "/documents",
+      payload: { sourceId: SOURCE_ID, filePath: "/tmp/handbook.md" },
+    });
+
+    expect(response.statusCode).toBe(404);
+    expect(errorOf(response).code).toBe("not_found");
+    expect(calls.documents).toEqual([]);
+  });
+
   it("lists documents through the ingestion seam", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "GET",
       url: `/sources/${SOURCE_ID}/documents?tenantId=acme&aclTags=finance&includeInactive=true`,
     });
@@ -251,7 +446,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("rejects a non-boolean includeInactive query value", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "GET",
       url: `/sources/${SOURCE_ID}/documents?includeInactive=yes`,
     });
@@ -267,7 +462,7 @@ describe("InterfaceSeam HTTP", () => {
       "sourceId must be a UUID: not-a-uuid",
     );
 
-    const response = await app.inject({ method: "GET", url: "/sources" });
+    const response = await authorized({ method: "GET", url: "/sources" });
 
     expect(response.statusCode).toBe(400);
     expect(errorOf(response)).toEqual({
@@ -277,7 +472,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("searches through the retrieval seam and defaults topK", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "POST",
       url: "/search",
       payload: {
@@ -300,7 +495,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("answers through the agent seam", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "POST",
       url: "/ask",
       payload: { query: "revenue?", sourceIds: [SOURCE_ID] },
@@ -311,7 +506,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("accepts topK up to 1000 and rejects anything above it", async () => {
-    const accepted = await app.inject({
+    const accepted = await authorized({
       method: "POST",
       url: "/search",
       payload: {
@@ -333,7 +528,7 @@ describe("InterfaceSeam HTTP", () => {
     ]);
 
     calls.searches.length = 0;
-    const rejected = await app.inject({
+    const rejected = await authorized({
       method: "POST",
       url: "/search",
       payload: {
@@ -355,7 +550,7 @@ describe("InterfaceSeam HTTP", () => {
       "hybrid",
       "rebuild",
     );
-    const response = await app.inject({
+    const response = await authorized({
       method: "POST",
       url: "/search",
       payload: {
@@ -370,7 +565,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("rejects an invalid search body with a structured 400", async () => {
-    const response = await app.inject({
+    const response = await authorized({
       method: "POST",
       url: "/search",
       payload: { query: "revenue", sourceIds: [SOURCE_ID] },
@@ -382,7 +577,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("maps malformed and empty JSON bodies to a structured 400", async () => {
-    const malformed = await app.inject({
+    const malformed = await authorized({
       method: "POST",
       url: "/search",
       headers: { "content-type": "application/json" },
@@ -393,7 +588,7 @@ describe("InterfaceSeam HTTP", () => {
     expect(errorOf(malformed).code).toBe("invalid_request");
     expect(errorOf(malformed).message).toBeTruthy();
 
-    const empty = await app.inject({
+    const empty = await authorized({
       method: "POST",
       url: "/search",
       headers: { "content-type": "application/json" },
@@ -406,13 +601,13 @@ describe("InterfaceSeam HTTP", () => {
   });
 
   it("returns a structured 404 for unknown routes and methods", async () => {
-    const unknown = await app.inject({ method: "GET", url: "/nope" });
+    const unknown = await authorized({ method: "GET", url: "/nope" });
 
     expect(unknown.statusCode).toBe(404);
     expect(errorOf(unknown).code).toBe("not_found");
     expect(errorOf(unknown).message).toBeTruthy();
 
-    const wrongMethod = await app.inject({
+    const wrongMethod = await authorized({
       method: "PUT",
       url: "/search",
       payload: {},
@@ -435,7 +630,7 @@ describe("InterfaceSeam HTTP", () => {
     ];
 
     for (const payload of bodies) {
-      const response = await app.inject({
+      const response = await authorized({
         method: "POST",
         url: "/search",
         payload,

@@ -1,10 +1,8 @@
 import type { FastifyInstance } from "fastify";
 import { type Logger, pino } from "pino";
 import { type AgentSeam, createDefaultAgentService } from "./agent/index.js";
-import {
-  type IngestionSeam,
-  createIngestionService,
-} from "./ingestion/index.js";
+import { type Principal, createAuthenticator } from "./contracts/access.js";
+import { createIngestionService } from "./ingestion/index.js";
 import type { InterfaceDependencies } from "./interfaces/dependencies.js";
 import { createHttpApp } from "./interfaces/http/index.js";
 import {
@@ -13,6 +11,7 @@ import {
   createDefaultReranker,
   createDefaultRetrievalService,
 } from "./retrieval/index.js";
+import { authorizeRead } from "./storage/access.js";
 import { type Database, createDatabase } from "./storage/db.js";
 
 export interface AppRuntimeOptions {
@@ -30,11 +29,9 @@ export interface AppRuntime {
 export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
   // Lazy services must resolve the same model configuration throughout this runtime.
   const env = { ...(options.env ?? process.env) };
+  const authenticate = createAuthenticator(env.BORGES_API_KEYS);
   const database = createDatabase(env.DATABASE_URL);
   const logger = pino({ level: env.LOG_LEVEL ?? "info" }, pino.destination(2));
-  const ingestion = memoize<IngestionSeam>(() =>
-    createIngestionService({ db: database.db, env }),
-  );
   const reranker = memoize<Reranker>(() => createDefaultReranker(env));
   const retrieval = memoize<RetrievalSeam>(() =>
     createDefaultRetrievalService({
@@ -50,22 +47,46 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
       reranker: reranker(),
     }),
   );
+  function session(actor: Principal): InterfaceDependencies {
+    return {
+      ingestion: createIngestionService({ db: database.db, env, actor }),
+      retrieval: {
+        async search(request) {
+          const scope = await authorizeRead(database.db, actor, request);
+          return retrieval().search({ ...request, ...scope });
+        },
+      },
+      agent: {
+        async ask(request, onSearch) {
+          const scope = await authorizeRead(database.db, actor, request);
+          return agent().ask({ ...request, ...scope }, onSearch);
+        },
+      },
+    };
+  }
+
+  // CLI and stdio handle authentication errors inside their normal error envelopes.
+  const local = memoize(() => session(authenticate(env.BORGES_API_KEY)));
   const deps: InterfaceDependencies = {
     get ingestion() {
-      return ingestion();
+      return local().ingestion;
     },
     get retrieval() {
-      return retrieval();
+      return local().retrieval;
     },
     get agent() {
-      return agent();
+      return local().agent;
     },
   };
   return {
     deps,
     database,
     logger,
-    http: () => createHttpApp({ deps, loggerInstance: logger }),
+    http: () =>
+      createHttpApp({
+        authenticate: (key) => session(authenticate(key)),
+        loggerInstance: logger,
+      }),
     close: async () => {
       await database.close();
     },

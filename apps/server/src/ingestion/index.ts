@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import path from "node:path";
-import { type SQL, type SQLWrapper, and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import {
+  AccessError,
+  type Principal,
+  authorizedScope,
+  requireRole,
+} from "../contracts/access.js";
 import type { EvidenceIR } from "../contracts/evidence-ir.js";
 import { isUuid } from "../contracts/ids.js";
 import {
@@ -15,6 +21,7 @@ import {
   type PreparedIndex,
   createDefaultDocumentIndexer,
 } from "../indexing/index.js";
+import { aclVisible, visibleSource } from "../storage/access.js";
 import type { DbClient, DbTransaction } from "../storage/db.js";
 import {
   events,
@@ -117,6 +124,7 @@ export interface IngestionSeam {
 }
 
 export interface IngestionDependencies {
+  actor: Principal;
   db: DbClient;
   parser?: ParserWorker;
   indexer?: DocumentIndexer;
@@ -144,12 +152,11 @@ const JOB_TRANSITIONS: Record<
 };
 
 const MAX_ERROR_MESSAGE_LENGTH = 2000;
-const DEFAULT_TENANT_ID = "default";
 
 export function createIngestionService(
   dependencies: IngestionDependencies,
 ): IngestionSeam {
-  const { db } = dependencies;
+  const { db, actor } = dependencies;
   const env = dependencies.env ?? process.env;
   const parser = dependencies.parser ?? createDefaultParserWorkerClient(env);
   const indexer = dependencies.indexer ?? createLazyDocumentIndexer(env);
@@ -157,7 +164,8 @@ export function createIngestionService(
 
   async function checkIndexProfile(sourceId: string): Promise<string> {
     requireUuid(sourceId, "sourceId");
-    const source = await readSource(db, sourceId);
+    requireRole(actor, "admin");
+    const source = await readSource(db, sourceId, actor);
     // Eval preflights all languages before it creates missing sources.
     const profile = indexer.profile(source?.extractHyperedge ?? false);
     if (source) checkSourceProfile(source, profile);
@@ -168,7 +176,9 @@ export function createIngestionService(
     input: SubmitDocumentInput,
   ): Promise<IngestionJobView> {
     requireUuid(input.sourceId, "sourceId");
-    const source = await readSource(db, input.sourceId);
+    requireRole(actor, "editor");
+    const { tenantId } = authorizedScope(actor, input);
+    const source = await readSource(db, input.sourceId, actor);
     if (!source) {
       throw new IngestionError(
         "source_not_found",
@@ -176,8 +186,7 @@ export function createIngestionService(
       );
     }
     const title = input.title ?? path.basename(input.filePath);
-    const tenantId = input.tenantId ?? source.tenantId;
-    const aclTags = input.aclTags ?? source.acl;
+    const aclTags = [...new Set(input.aclTags ?? source.acl)];
     const [createdJob] = await db
       .insert(ingestionJobs)
       .values({
@@ -198,12 +207,15 @@ export function createIngestionService(
       const profile = indexer.profile(source.extractHyperedge);
       checkSourceProfile(source, profile);
       const contentHash = await sha256File(input.filePath);
-      // An unbound source can acquire a different profile during hashing.
-      const reusableDocumentId =
-        source.indexProfile === null
-          ? null
-          : await findActiveDocumentByHash(db, input.sourceId, contentHash);
-      if (reusableDocumentId) {
+      const reusableDocumentId = await checkWriteConflicts(db, {
+        sourceId: input.sourceId,
+        title,
+        contentHash,
+        tenantId,
+        aclTags,
+      });
+      // An unbound source may have acquired a different profile during hashing.
+      if (source.indexProfile !== null && reusableDocumentId) {
         await markJobReady(db, jobId, reusableDocumentId);
         return await requireJob(jobId);
       }
@@ -252,7 +264,7 @@ export function createIngestionService(
         profile,
         prepared,
       });
-      if (mirrorText !== null) {
+      if (mirrorText !== null && persisted.createdNewDocument) {
         await writeMirrorFile({
           mirrorRoot,
           sourceId: input.sourceId,
@@ -267,6 +279,7 @@ export function createIngestionService(
       } else {
         await markJobFailed(db, jobId, failure);
       }
+      if (error instanceof AccessError) throw error;
       return await requireJob(jobId);
     }
     if (!persisted) {
@@ -278,11 +291,12 @@ export function createIngestionService(
 
   async function getJob(jobId: string): Promise<IngestionJobView | null> {
     requireUuid(jobId, "jobId");
-    return readJob(db, jobId);
+    requireRole(actor, "editor");
+    return readJob(db, jobId, actor);
   }
 
   async function listSources(filter: SourceFilter = {}): Promise<SourceView[]> {
-    const { tenantId, aclTags } = resolveScope(filter);
+    const scope = authorizedScope(actor, filter);
     const rows = await db
       .select({
         sourceId: sources.id,
@@ -293,14 +307,13 @@ export function createIngestionService(
         createdAt: sources.createdAt,
       })
       .from(sources)
-      .where(
-        and(eq(sources.tenantId, tenantId), aclVisible(sources.acl, aclTags)),
-      )
+      .where(visibleSource(scope))
       .orderBy(sources.createdAt, sources.id);
     return rows.map(toSourceView);
   }
 
   async function createSource(input: CreateSourceInput): Promise<SourceView> {
+    requireRole(actor, "admin");
     const name = input.name.trim();
     if (name.length === 0) {
       throw new IngestionError(
@@ -308,7 +321,10 @@ export function createIngestionService(
         "source name must not be empty",
       );
     }
-    const { tenantId, aclTags } = resolveScope(input);
+    const { tenantId, aclTags } = authorizedScope(actor, {
+      ...input,
+      aclTags: input.aclTags ?? [],
+    });
     const [row] = await db
       .insert(sources)
       .values({
@@ -335,15 +351,14 @@ export function createIngestionService(
     input: ListDocumentsInput,
   ): Promise<DocumentView[]> {
     requireUuid(input.sourceId, "sourceId");
-    const { tenantId, aclTags } = resolveScope(input);
+    const { tenantId, aclTags } = authorizedScope(actor, input);
     const [source] = await db
       .select({ id: sources.id })
       .from(sources)
       .where(
         and(
           eq(sources.id, input.sourceId),
-          eq(sources.tenantId, tenantId),
-          aclVisible(sources.acl, aclTags),
+          visibleSource({ tenantId, aclTags }),
         ),
       )
       .limit(1);
@@ -384,11 +399,25 @@ export function createIngestionService(
   }
 
   async function deleteDocument(documentId: string): Promise<void> {
+    requireRole(actor, "admin");
     requireUuid(documentId, "documentId");
     await db.transaction(async (tx) => {
       const [deleted] = await tx
         .delete(documents)
-        .where(eq(documents.id, documentId))
+        .where(
+          and(
+            eq(documents.id, documentId),
+            eq(documents.tenantId, actor.tenantId),
+            aclVisible(documents.acl, actor.aclTags),
+            inArray(
+              documents.sourceId,
+              tx
+                .select({ id: sources.id })
+                .from(sources)
+                .where(visibleSource(actor)),
+            ),
+          ),
+        )
         .returning({
           sourceId: documents.sourceId,
           title: documents.title,
@@ -475,7 +504,7 @@ export function createIngestionService(
     prepared: PreparedIndex;
   }): Promise<PersistVersionResult> {
     return await db.transaction(async (tx) => {
-      const source = await readSource(tx, input.sourceId, true);
+      const source = await readSource(tx, input.sourceId, actor, true);
       if (!source)
         throw new IngestionFailure(
           "source_not_found",
@@ -488,11 +517,7 @@ export function createIngestionService(
           .set({ indexProfile: input.profile })
           .where(eq(sources.id, input.sourceId));
       }
-      const concurrentDocumentId = await findActiveDocumentByHash(
-        tx,
-        input.sourceId,
-        input.contentHash,
-      );
+      const concurrentDocumentId = await checkWriteConflicts(tx, input);
       if (concurrentDocumentId) {
         return {
           newDocumentId: concurrentDocumentId,
@@ -569,7 +594,7 @@ export function createIngestionService(
   }
 
   async function requireJob(jobId: string): Promise<IngestionJobView> {
-    const job = await readJob(db, jobId);
+    const job = await readJob(db, jobId, actor);
     if (!job) {
       throw new Error(`ingestion job not found: ${jobId}`);
     }
@@ -587,10 +612,15 @@ export function createIngestionService(
   };
 }
 
-async function readSource(db: QueryExecutor, sourceId: string, lock = false) {
+async function readSource(
+  db: QueryExecutor,
+  sourceId: string,
+  actor: Principal,
+  lock = false,
+) {
   const query = db
     .select({
-      tenantId: sources.tenantId,
+      visible: sql<boolean>`${visibleSource(actor)}`,
       acl: sources.acl,
       extractHyperedge: sources.extractHyperedge,
       indexProfile: sources.indexProfile,
@@ -599,6 +629,12 @@ async function readSource(db: QueryExecutor, sourceId: string, lock = false) {
     .from(sources)
     .where(eq(sources.id, sourceId));
   const [source] = await (lock ? query.for("update") : query);
+  if (source && !source.visible) {
+    throw new IngestionError(
+      "source_not_found",
+      `source not found: ${sourceId}`,
+    );
+  }
   return source;
 }
 
@@ -626,6 +662,7 @@ function requireUuid(value: string, field: string): void {
 async function readJob(
   executor: QueryExecutor,
   jobId: string,
+  actor: Principal,
 ): Promise<IngestionJobView | null> {
   const [job] = await executor
     .select({
@@ -637,7 +674,24 @@ async function readJob(
       errorMessage: ingestionJobs.errorMessage,
     })
     .from(ingestionJobs)
-    .where(eq(ingestionJobs.id, jobId))
+    .innerJoin(sources, eq(sources.id, ingestionJobs.sourceId))
+    .leftJoin(documents, eq(documents.id, ingestionJobs.documentId))
+    .where(
+      and(
+        eq(ingestionJobs.id, jobId),
+        visibleSource(actor),
+        eq(ingestionJobs.tenantId, actor.tenantId),
+        aclVisible(ingestionJobs.acl, actor.aclTags),
+        or(
+          sql`${ingestionJobs.documentId} is null`,
+          and(
+            eq(documents.sourceId, sources.id),
+            eq(documents.tenantId, actor.tenantId),
+            aclVisible(documents.acl, actor.aclTags),
+          ),
+        ),
+      ),
+    )
     .limit(1);
   if (!job) {
     return null;
@@ -652,23 +706,47 @@ async function readJob(
   };
 }
 
-async function findActiveDocumentByHash(
+// Both uniqueness constraints span an entire source. Filtering out hidden
+// rows here would allow a writer to retire them or reuse their IDs.
+async function checkWriteConflicts(
   executor: QueryExecutor,
-  sourceId: string,
-  contentHash: string,
+  input: {
+    sourceId: string;
+    title: string;
+    contentHash: string;
+    tenantId: string;
+    aclTags: string[];
+  },
 ): Promise<string | null> {
-  const [document] = await executor
-    .select({ id: documents.id })
+  const matches = await executor
+    .select({
+      id: documents.id,
+      hash: documents.contentHash,
+      tenantId: documents.tenantId,
+      acl: documents.acl,
+    })
     .from(documents)
     .where(
       and(
-        eq(documents.sourceId, sourceId),
-        eq(documents.contentHash, contentHash),
+        eq(documents.sourceId, input.sourceId),
         eq(documents.isActive, true),
+        or(
+          eq(documents.title, input.title),
+          eq(documents.contentHash, input.contentHash),
+        ),
       ),
-    )
-    .limit(1);
-  return document?.id ?? null;
+    );
+  for (const match of matches) {
+    const tags = new Set(match.acl);
+    if (
+      match.tenantId !== input.tenantId ||
+      tags.size !== input.aclTags.length ||
+      !input.aclTags.every((tag) => tags.has(tag))
+    ) {
+      throw new AccessError("forbidden");
+    }
+  }
+  return matches.find((row) => row.hash === input.contentHash)?.id ?? null;
 }
 
 async function setJobStatus(
@@ -776,32 +854,6 @@ function createLazyDocumentIndexer(env: NodeJS.ProcessEnv): DocumentIndexer {
     profile: (extractHyperedge) => resolve().profile(extractHyperedge),
     prepare: (input) => resolve().prepare(input),
     persist: (tx, input) => resolve().persist(tx, input),
-  };
-}
-
-function aclVisible(acl: SQLWrapper, aclTags: readonly string[]): SQL {
-  return sql`(${acl} && ${textArrayLiteral(aclTags)} or cardinality(${acl}) = 0)`;
-}
-
-function textArrayLiteral(values: readonly string[]): SQL {
-  const items = sql.join(
-    values.map((value) => sql`${value}::text`),
-    sql`, `,
-  );
-  return sql`ARRAY[${items}]::text[]`;
-}
-
-function unique(values: readonly string[]): string[] {
-  return [...new Set(values)];
-}
-
-function resolveScope(scope: {
-  tenantId?: string;
-  aclTags?: readonly string[];
-}): { tenantId: string; aclTags: string[] } {
-  return {
-    tenantId: scope.tenantId?.trim() || DEFAULT_TENANT_ID,
-    aclTags: unique(scope.aclTags ?? []),
   };
 }
 

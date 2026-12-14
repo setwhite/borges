@@ -1,4 +1,5 @@
 import type { AgentErrorCode } from "../../agent/index.js";
+import type { AccessError } from "../../contracts/access.js";
 import type { IngestionErrorCode } from "../../ingestion/index.js";
 import type { RetrievalErrorCode } from "../../retrieval/index.js";
 import { toInterfaceError } from "../errors.js";
@@ -40,12 +41,16 @@ export class CliConfirmationRequired extends Error {
 }
 
 type CliDomainErrorCode =
+  | AccessError["code"]
   | RetrievalErrorCode
   | IngestionErrorCode
   | AgentErrorCode
   | "internal_error";
 
 const EXIT_BY_CODE: Record<CliDomainErrorCode, CliExitCode> = {
+  unauthenticated: EXIT_CODES.invalidInput,
+  forbidden: EXIT_CODES.invalidInput,
+  resource_not_found: EXIT_CODES.notFound,
   source_not_found: EXIT_CODES.notFound,
   invalid_request: EXIT_CODES.invalidInput,
   rg_invalid_pattern: EXIT_CODES.invalidInput,
@@ -129,6 +134,11 @@ function exitCodeFor(code: string): CliExitCode {
 
 function hintFor(code: string, exitCode: CliExitCode): string | undefined {
   switch (code) {
+    case "unauthenticated":
+      return "Set BORGES_API_KEY to a configured credential.";
+    case "forbidden":
+      return "Check your role, tenant and ACL tags.";
+    case "resource_not_found":
     case "source_not_found":
       return "Check the source id with `borges sources list`.";
     case "invalid_request":

@@ -1,4 +1,5 @@
 import { AgentError } from "../agent/index.js";
+import { AccessError } from "../contracts/access.js";
 import { IngestionError } from "../ingestion/index.js";
 import { RetrievalError } from "../retrieval/index.js";
 
@@ -11,6 +12,14 @@ interface InterfaceErrorPayload {
 const MAX_MESSAGE_LENGTH = 500;
 
 export function toInterfaceError(error: unknown): InterfaceErrorPayload {
+  if (error instanceof AccessError) {
+    const status = {
+      unauthenticated: 401,
+      forbidden: 403,
+      resource_not_found: 404,
+    }[error.code];
+    return { status, code: error.code, message: error.message };
+  }
   if (error instanceof RetrievalError) {
     return {
       status: retrievalStatus(error.code),

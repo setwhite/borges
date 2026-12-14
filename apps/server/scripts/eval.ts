@@ -5,6 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { eq } from "drizzle-orm";
+import { requireMaintenanceKey } from "../src/contracts/access.js";
 import {
   EVAL_SOURCE_IDS,
   EVAL_SOURCE_NAMES,
@@ -55,6 +56,7 @@ async function main(): Promise<void> {
     );
   }
 
+  requireMaintenanceKey(process.env);
   const runtime = createAppRuntime();
   try {
     const result = await runEval({

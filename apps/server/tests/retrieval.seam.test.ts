@@ -231,6 +231,11 @@ async function seedCorpus(options: CorpusOptions = {}): Promise<Corpus> {
   const embedding = options.embedding ?? new TokenEmbeddingProvider();
   const reranker = options.reranker ?? new OverlapReranker();
   const ingestion = createIngestionService({
+    actor: {
+      tenantId: "default",
+      role: "editor",
+      aclTags: options.aclTags ?? [],
+    },
     db,
     mirrorRoot,
     parser: options.parser ?? stubParser(),
