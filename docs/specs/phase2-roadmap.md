@@ -4,9 +4,9 @@
 
 ## 后续工作
 
-1. **先做一个可复现的演示**。在隔离库用合成制度文本演示同名修订、后台恢复与越权拒绝。先用 CLI 查看任务和当前版本，不依赖真实问答。
+1. **恢复双语检索评测**。按[评测交接](#恢复真实评测的条件)重建隔离索引，对比无精排、默认精排和限制候选三组结果。不要在原开发库复跑。
 2. **展示原文前先补权限校验**。引用目前只有分块 ID、信源 ID 和锚点。需要能按权限读取引用对应的版本，不能用第二次检索猜测出处。证据查看页尚未实现。
-3. **真实评测暂缓**。先确认模型来源、重建隔离索引，再确认 Rerank 额度。不要直接在原开发库重跑。见[恢复真实评测的条件](#恢复真实评测的条件)。
+3. **准备可复现的演示**。在隔离库用合成制度文本演示同名修订、后台恢复与越权拒绝。先用 CLI 查看任务和当前版本，不依赖真实问答。
 
 ## 已验证的行为
 
@@ -65,16 +65,34 @@
 
 [上次复审](../audit/todo-07-eval-harness.md)记录了 167 篇文档、60 道题的检索结果。40 道可答题的 recall@5 为 93.3%（中文 100%，英文 86.7%）。只有 33 道找齐全部证据，另外 7 道只命中部分证据。上次复跑遇到 Rerank 配额错误，尚无真实问答的引用命中率、库外拒答率和库内误拒率。
 
-这组题的独立检索全部使用 hybrid，不证明超边或 rg 的优势。评测工具可离线测试，真实复跑仍需模型服务。先在新库重建并核对索引，确认配额后再跑。
+这组题的独立检索全部使用 hybrid，不证明超边或 rg 的优势。上述结果不是新模型的基线。
+
+### 本轮交接
+
+- 本机已有 bilingual-v1（167 篇、60 题）。向量模型配置为 `qwen3-embedding-8b`，未核实旧索引的模型。原开发库未迁移，完整检查使用的临时库已清理。
+- 硅基流动 `BAAI/bge-reranker-v2-m3` 实测一次请求、两条候选，HTTP 200，统计到 40 个 Token。只验证了接口和计量，未跑真实语料评测。
+- 合成样例中，默认送精排 20 条，限制后送 12 条。重复请求命中缓存和关闭精排时均未发送精排请求。各组均返回 5 条，不代表质量相同。
+
+### 复跑顺序
 
 1. 按 [README](../../README.md) 恢复环境。缺少 `evals/cache/bilingual-v1/dataset.json` 时再运行 `just eval-fetch`。确认中英信源只含本轮评测语料。
 2. 对照入库与查询模型。若从 text-embedding-v4 切换到 qwen3-embedding-8b，原报告只能当作历史参考。使用独立开发库、镜像目录和不含旧清单的语料副本重建。当前原库缺少模型记录，不要直接补写或使用 `--reingest` 换模型；后者逐篇删除再提交，失败可能留下半套索引。
-3. 仅在索引一致后执行下列命令。两者会写入评测信源并调用外部服务。`--sanitize` 只脱敏报告，`--no-write` 只阻止报告落盘。
+3. 确认外发范围、向量服务的 1536 维输出及费用后再重建。下列命令会写入评测信源并调用外部服务。关闭精排仍会调用向量模型。先核对隔离库连接和 default 租户管理员身份，再[设置精排预算](../../README.md#控制精排用量)。`--sanitize` 只脱敏报告，`--no-write` 只阻止报告落盘。
 
 ```bash
-# 将目录替换为隔离副本。两个命令都必须显式选择该目录。
-just eval-retrieval --dataset evals/cache/rebuild --sanitize --out .data/evals/rebuild-retrieval.json
-just eval --dataset evals/cache/rebuild --sanitize --out .data/evals/rebuild-full.json
+# 使用同一隔离副本和索引。对照时关闭缓存，避免混入历史命中。
+export RERANK_CACHE_DIR=
+RERANK_MODE=off just eval-retrieval --dataset evals/cache/rebuild --sanitize --out .data/evals/rrf.json
+RERANK_MODE=always RERANK_MAX_CANDIDATES= just eval-retrieval --dataset evals/cache/rebuild --sanitize --out .data/evals/bge.json
+RERANK_MODE=always RERANK_MAX_CANDIDATES=12 just eval-retrieval --dataset evals/cache/rebuild --sanitize --out .data/evals/bge-12.json
+```
+
+对比质量、延迟和报告中的 `run.rerank` 用量。选定策略、确认问答模型和费用后再跑 full。新模型的分数分布可能不同，先以默认 `AGENT_REFUSAL_THRESHOLD=0.2` 为基线，结合库外拒答和库内误拒校准。不要将该阈值用于无精排的融合分数。
+
+```bash
+# 示例：不截断候选，使用原拒答阈值。
+RERANK_MODE=always RERANK_MAX_CANDIDATES= AGENT_REFUSAL_THRESHOLD=0.2 \
+  just eval --dataset evals/cache/rebuild --sanitize --out .data/evals/rebuild-full.json
 ```
 
 ### 验收

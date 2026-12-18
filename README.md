@@ -8,7 +8,7 @@ Borges 是面向企业知识库的多模态 RAG 工程原型。它把文本、�
 
 - **只想确认代码能跑**：依赖已安装时，在仓库根目录执行下面两条命令。不需要数据库、解析服务或模型密钥。
 - **要运行服务**：先按[快速开始](#快速开始)准备隔离库，再[配置身份](#配置身份)。旧向量的模型不明，不能用当前模型名回填。
-- **下一步建议**：用合成文档演示修订、任务恢复和权限隔离。真实评测与 Rerank 优化暂缓，详见[后续工作](docs/specs/phase2-roadmap.md#后续工作)。
+- **继续检索评测**：硅基流动 BGE 已验证接口和用量统计，尚未验证双语检索质量。先看[评测交接](docs/specs/phase2-roadmap.md#恢复真实评测的条件)，确认向量服务和费用后再重建隔离索引。可[关闭或限制精排](#控制精排用量)，但这不限制向量模型的用量。
 
 ```bash
 pnpm --filter @borges/server run build
@@ -75,7 +75,7 @@ read -rp '填入返回的 sourceId: ' id
 borges documents list --source-id "$id"
 ```
 
-要试一次真实入库，选用非评测信源。以下命令可能产生费用。入库需要配置 `EMBEDDING_*`（1536 维）。检索入口还会读取 `RERANK_*` 配置。问答和超边抽取需要 `OPENAI_*` 与 `LLM_MODEL`。
+要试一次真实入库，选用非评测信源。以下命令可能产生费用。入库需要配置 `EMBEDDING_*`（1536 维）。检索默认需要精排凭据，可用 `RERANK_MODE=off` 关闭。问答和超边抽取需要 `OPENAI_*` 与 `LLM_MODEL`。
 
 ```bash
 borges ingest --source-id "$id" --file ../../README.md  # 确认 data.status 为 READY
@@ -84,6 +84,25 @@ borges ask --source-id "$id" --query 'Borges 把文档写入什么数据库？'
 ```
 
 文本和代码由主服务直读。PDF 和音频需配置相应的 MinerU 或 DeepSeek 凭据，另开终端运行 `just parser-serve`，入库时传绝对路径。
+
+### 控制精排用量
+
+默认 `RERANK_MODE=always`，不截断候选、不限制请求次数、不缓存。下列示例沿用上面的 Bash 函数和信源。关闭精排只省去 Rerank，语义检索仍会调用向量模型。
+
+```bash
+# 无精排凭据也能检索。仅影响这次调用。
+RERANK_MODE=off borges search --source-id "$id" --query ParadeDB --mode hybrid
+
+# 已有精排额度时才使用。最多一次远程精排，相同请求可跨进程复用。
+RERANK_MAX_CANDIDATES=12 RERANK_MAX_REQUESTS=1 RERANK_CACHE_DIR=.data/rerank-v1 \
+  borges search --source-id "$id" --query ParadeDB --mode hybrid
+```
+
+- **关闭精排**：hybrid 返回 RRF 融合分数，hyperedge 返回共享实体计数，rg 不变。前两者不是相关性概率，不能套用问答阈值。此时只支持检索和 retrieval-only 评测，ask 与 full 评测会在模型调用前报错。
+- **限制候选**：`RERANK_MAX_CANDIDATES` 为正整数。只截断融合或超边扩展后的队列，不缩小初始召回池。若请求的 topK 更大，则保留到 topK。Agent 对 rg 证据的最终校验不截断。
+- **限制请求**：`RERANK_MAX_REQUESTS` 为非负整数。设为 0 时只允许命中缓存，不是关闭精排。预算在单个应用实例内共享，包含所有租户、Agent 工具检索和 rg 校验，失败请求也计数。每次 CLI 调用、每次评测或服务重启都会重新计数。这不是 Token 或金额上限。耗尽后返回 `rerank_budget_exhausted`（HTTP 429、CLI 退出码 6），不降级、不自动重试。
+- **复用分数**：`RERANK_CACHE_DIR` 留空禁用。相对路径从进程工作目录解析。仅复用同租户、同端点、同模型且查询和有序候选文本完全一致的整批请求。文件名为摘要，内容只有位置和分数。使用可信的本地私有目录，不跨部署共用。缓存不会自动过期，模型同名更新时更换目录。并发首次请求可能各自计费。
+- **查看用量**：评测摘要和报告的 `run.rerank` 记录策略及用量，关闭时 usage 为 null。其他入口可用 `LOG_LEVEL=debug` 查看累计值。requests 和 documents 是发往上游的请求数和分块数，cacheHits 是命中的批次数。reportedTokens 优先累计服务返回的 `usage.total_tokens`，硅基流动则取 `meta.tokens` 中输入与输出 Token 之和。unreportedRequests 是缺少用量的请求数，不要把缺报当成免费。
 
 ### 本机后台入库
 
