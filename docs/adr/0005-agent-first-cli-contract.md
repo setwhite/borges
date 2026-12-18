@@ -16,12 +16,13 @@
   | `2` | 参数解析错误 | 未知命令、缺必填参数、非法 `--format` / `--mode` / `--top-k` |
   | `4` | 资源不存在 | `source_not_found` |
   | `5` | 输入值非法 | `invalid_request`、`rg_invalid_pattern`、`rg_sandbox_escape` |
+  | `6` | 精排请求预算耗尽，不自动重试 | `rerank_budget_exhausted` |
   | `7` | 上游依赖失败 | `embedding_failed`、`bm25_failed`、`dense_failed`、`hyperedge_failed`、`rerank_failed`、`rg_failed`、`rg_unavailable`、`model_failed` |
   | `10` | 待人类确认 | 新增 `confirmation_required` |
   | `124` | 操作超时 | `rg_timeout`、`rerank_timeout` |
   | `130` | 被信号取消 | 用户中断 |
 
-  `3` 认证失败与 `6` 限流暂留空位，鉴权与限流上线后再启用。
+  `3` 认证失败暂留空位。
 - 破坏性命令在 JSON 或非 TTY 场景下未带 `-y/--yes` 时，不执行任何变更，直接以 `10` 返回 `confirmation_required`。当前破坏性命令只有 `delete`。
 - 错误体提供机器可读的 `retry_argv: string[]` 与人类可读的 `hint`。`retry_argv` 从已校验的参数重建，不拷贝原始 argv。破坏性命令的 `retry_argv` 只供人类确认，调用方不得自动执行。
 - 未来的流式命令采用裸 NDJSON，例如 `borges ask --stream`。每行一个自描述事件 `{ "type": "...", ... }`，不包外层信封。首行事件携带会话与查询标识。

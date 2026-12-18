@@ -67,6 +67,7 @@ export interface EvalReportRunInput {
     embedding: string | null;
     rerank: string | null;
   };
+  rerank?: EvalReport["run"]["rerank"];
   agentRefusalThreshold: string | null;
   ingest: EvalIngestSummary;
 }
@@ -346,6 +347,7 @@ export function buildEvalReport(input: BuildEvalReportInput): EvalReport {
       durationMs: durationMs(input.run.startedAt, input.run.finishedAt),
       gitCommit: input.run.gitCommit,
       models: input.run.models,
+      rerank: input.run.rerank,
       agentRefusalThreshold: input.run.agentRefusalThreshold,
       ingest: input.run.ingest,
     },

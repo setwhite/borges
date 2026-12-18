@@ -287,33 +287,32 @@ describe("AgentSeam", () => {
     ]);
   });
 
-  it("propagates an index conflict instead of converting the tool error to a refusal", async () => {
-    const error = new RetrievalError(
-      "index_profile_mismatch",
-      "hybrid",
-      "rebuild",
-    );
-    const { agent } = createScriptedAgent(
-      {
-        search: async () => {
-          throw error;
+  it.each(["index_profile_mismatch", "rerank_budget_exhausted"] as const)(
+    "propagates %s instead of converting the tool error to a refusal",
+    async (code) => {
+      const error = new RetrievalError(code, "hybrid", "blocked");
+      const { agent } = createScriptedAgent(
+        {
+          search: async () => {
+            throw error;
+          },
         },
-      },
-      [
-        fauxAssistantMessage(
-          fauxToolCall("search_hybrid", { query: AGENT_TOKEN }),
-        ),
-        finalAnswer({
-          answer: "no evidence",
-          refused: true,
-          citationChunkIds: [],
-        }),
-      ],
-    );
-    await expect(
-      agent.ask({ query: "retry?", sourceIds: [randomUUID()] }),
-    ).rejects.toBe(error);
-  });
+        [
+          fauxAssistantMessage(
+            fauxToolCall("search_hybrid", { query: AGENT_TOKEN }),
+          ),
+          finalAnswer({
+            answer: "no evidence",
+            refused: true,
+            citationChunkIds: [],
+          }),
+        ],
+      );
+      await expect(
+        agent.ask({ query: "retry?", sourceIds: [randomUUID()] }),
+      ).rejects.toBe(error);
+    },
+  );
 
   it("reports only hit identities for each completed tool search, including empty results", async () => {
     const { chunk, sourceId, retrieval } = await seedKnowledgeBase();

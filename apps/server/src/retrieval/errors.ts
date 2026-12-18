@@ -9,6 +9,7 @@ export type RetrievalErrorCode =
   | "bm25_failed"
   | "dense_failed"
   | "hyperedge_failed"
+  | "rerank_budget_exhausted"
   | "rerank_failed"
   | "rerank_timeout"
   | "rg_failed"

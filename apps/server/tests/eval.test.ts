@@ -984,12 +984,27 @@ describe("eval metrics", () => {
         finishedAt: "2024-01-01T00:00:01.000Z",
         gitCommit: null,
         models: { llm: "llm", embedding: "embedding", rerank: "rerank" },
+        rerank: {
+          mode: "always",
+          maxCandidates: 12,
+          maxRequests: 10,
+          cacheEnabled: true,
+          usage: {
+            requests: 1,
+            documents: 12,
+            reportedTokens: 432,
+            unreportedRequests: 0,
+            cacheHits: 1,
+          },
+        },
         agentRefusalThreshold: "0.2",
         ingest: { documents: 1, submitted: 1, reused: 0, deleted: 0 },
       },
     });
 
     const sanitized = sanitizeEvalReport(report);
+    expect(sanitized.run.rerank?.usage?.reportedTokens).toBe(432);
+    expect(sanitized.run.rerank).toEqual(report.run.rerank);
     const serialized = JSON.stringify(sanitized);
     expect(evalSanitizedReportSchema.safeParse(sanitized).success).toBe(true);
     expect(serialized).not.toContain("query-sensitive");

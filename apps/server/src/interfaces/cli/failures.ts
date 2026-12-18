@@ -10,6 +10,7 @@ export const EXIT_CODES = {
   usage: 2,
   notFound: 4,
   invalidInput: 5,
+  quota: 6,
   upstream: 7,
   confirmationRequired: 10,
   timeout: 124,
@@ -68,6 +69,7 @@ const EXIT_BY_CODE: Record<CliDomainErrorCode, CliExitCode> = {
   bm25_failed: EXIT_CODES.upstream,
   dense_failed: EXIT_CODES.upstream,
   hyperedge_failed: EXIT_CODES.upstream,
+  rerank_budget_exhausted: EXIT_CODES.quota,
   rerank_failed: EXIT_CODES.upstream,
   rg_failed: EXIT_CODES.upstream,
   rg_unavailable: EXIT_CODES.upstream,
@@ -177,6 +179,8 @@ function hintFor(code: string, exitCode: CliExitCode): string | undefined {
     case "index_profile_unknown":
     case "index_profile_mismatch":
       return "Check the embedding configuration or rebuild in a separate source.";
+    case "rerank_budget_exhausted":
+      return "Check RERANK_MAX_REQUESTS before starting a new run.";
     case "model_config_invalid":
       return "Check the model configuration environment variables.";
     case "internal_error":

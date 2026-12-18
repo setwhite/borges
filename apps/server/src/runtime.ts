@@ -6,7 +6,7 @@ import { createIngestionService } from "./ingestion/index.js";
 import type { InterfaceDependencies } from "./interfaces/dependencies.js";
 import { createHttpApp } from "./interfaces/http/index.js";
 import {
-  type Reranker,
+  type RerankUsage,
   type RetrievalSeam,
   createDefaultReranker,
   createDefaultRetrievalService,
@@ -22,6 +22,7 @@ export interface AppRuntime {
   deps: InterfaceDependencies;
   database: Database;
   logger: Logger;
+  readonly rerankUsage: RerankUsage | null;
   http(): Promise<FastifyInstance>;
   close(): Promise<void>;
 }
@@ -32,7 +33,9 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
   const authenticate = createAuthenticator(env.BORGES_API_KEYS);
   const database = createDatabase(env.DATABASE_URL);
   const logger = pino({ level: env.LOG_LEVEL ?? "info" }, pino.destination(2));
-  const reranker = memoize<Reranker>(() => createDefaultReranker(env));
+  const reranker = memoize(() =>
+    createDefaultReranker(env, (usage) => logger.debug(usage, "rerank totals")),
+  );
   const retrieval = memoize<RetrievalSeam>(() =>
     createDefaultRetrievalService({
       db: database.db,
@@ -42,7 +45,9 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
   );
   const agent = memoize<AgentSeam>(() =>
     createDefaultAgentService({
-      retrieval: retrieval(),
+      get retrieval() {
+        return retrieval();
+      },
       env,
       reranker: reranker(),
     }),
@@ -87,6 +92,9 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
     deps,
     database,
     logger,
+    get rerankUsage() {
+      return reranker()?.usage ?? null;
+    },
     http: () =>
       createHttpApp({
         authenticate: (key) => session(authenticate(key)),

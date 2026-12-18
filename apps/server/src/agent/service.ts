@@ -12,6 +12,7 @@ import {
   type RetrievalSeam,
   type SearchHit,
   createDefaultReranker,
+  rerankSettings,
 } from "../retrieval/index.js";
 import { AgentError } from "./errors.js";
 import { createOpenAiCompatibleRuntime } from "./model.js";
@@ -34,7 +35,7 @@ const TOOL_LIMIT_REASON =
 
 export interface AgentDependencies {
   retrieval: RetrievalSeam;
-  reranker?: Reranker;
+  reranker?: Reranker | undefined;
   model: Model<Api>;
   streamFn: StreamFn;
   refusalThreshold?: number;
@@ -44,7 +45,7 @@ export interface AgentDependencies {
 
 export interface DefaultAgentDependencies {
   retrieval: RetrievalSeam;
-  reranker?: Reranker;
+  reranker?: Reranker | null;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -65,7 +66,7 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
       let semanticMaxScore = 0;
       let hasSemanticHit = false;
       let toolCallCount = 0;
-      let profileError: RetrievalError | undefined;
+      let fatalSearchError: RetrievalError | undefined;
       const tools = createRetrievalTools({
         retrieval: {
           search: async (search) => {
@@ -76,9 +77,10 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
               if (
                 error instanceof RetrievalError &&
                 (error.code === "index_profile_unknown" ||
-                  error.code === "index_profile_mismatch")
+                  error.code === "index_profile_mismatch" ||
+                  error.code === "rerank_budget_exhausted")
               ) {
-                profileError = error;
+                fatalSearchError = error;
                 agent.abort();
               }
               throw error;
@@ -131,7 +133,7 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
         content: request.query,
         timestamp: Date.now(),
       });
-      if (profileError) throw profileError;
+      if (fatalSearchError) throw fatalSearchError;
       const message = lastAssistantMessage(agent.state.messages);
       if (!message) {
         throw new AgentError(
@@ -154,6 +156,7 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
         dependencies.reranker,
         rgHits,
         request.query,
+        request.tenantId,
       );
       if (rgScores === null && !hasSemanticHit) {
         return refuse(LOW_RELEVANCE_ANSWER);
@@ -183,15 +186,25 @@ export function createAgentService(dependencies: AgentDependencies): AgentSeam {
   };
 }
 
+export function requireRerankForAsk(env: NodeJS.ProcessEnv) {
+  if (rerankSettings(env).mode === "off") {
+    throw new AgentError(
+      "model_config_invalid",
+      "RERANK_MODE=off disables ask and full evaluation; use search or retrieval-only evaluation",
+    );
+  }
+}
+
 export function createDefaultAgentService(
   dependencies: DefaultAgentDependencies,
 ): AgentSeam {
   const env = dependencies.env ?? process.env;
+  requireRerankForAsk(env);
   const runtime = createOpenAiCompatibleRuntime(env);
   const threshold = env.AGENT_REFUSAL_THRESHOLD?.trim();
   return createAgentService({
     retrieval: dependencies.retrieval,
-    reranker: dependencies.reranker ?? createDefaultReranker(env),
+    reranker: dependencies.reranker ?? createDefaultReranker(env) ?? undefined,
     model: runtime.model,
     streamFn: runtime.streamFn,
     ...(threshold ? { refusalThreshold: parseThreshold(threshold) } : {}),
@@ -202,6 +215,7 @@ async function rerankRgHits(
   reranker: Reranker | undefined,
   hits: ReadonlyMap<string, SearchHit>,
   query: string,
+  tenantId: string | undefined,
 ): Promise<Map<string, number> | null> {
   if (!reranker || hits.size === 0) {
     return null;
@@ -211,10 +225,16 @@ async function rerankRgHits(
   try {
     results = await reranker.rerank({
       mode: "rg",
+      ...(tenantId !== undefined ? { tenantId } : {}),
       query,
       documents: entries.map((hit) => hit.content),
     });
   } catch (error) {
+    if (
+      error instanceof RetrievalError &&
+      error.code === "rerank_budget_exhausted"
+    )
+      throw error;
     throw new AgentError(
       "rerank_failed",
       `rg evidence rerank failed: ${errorMessage(error)}`,

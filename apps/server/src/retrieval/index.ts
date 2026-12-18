@@ -35,7 +35,7 @@ export interface RetrievalSeam {
 export interface RetrievalDependencies {
   db: DbClient;
   embeddingProvider: EmbeddingProvider;
-  reranker: Reranker;
+  reranker: Reranker | null;
   mirrorRoot: string;
   rgPath?: string;
   rgTimeoutMs?: number;
@@ -115,7 +115,7 @@ export function createRetrievalService(
 
 export interface DefaultRetrievalDependencies {
   db: DbClient;
-  reranker?: Reranker;
+  reranker?: Reranker | null;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -126,7 +126,10 @@ export function createDefaultRetrievalService(
   return createRetrievalService({
     db: dependencies.db,
     embeddingProvider: createDefaultEmbeddingProvider(env),
-    reranker: dependencies.reranker ?? createDefaultReranker(env),
+    reranker:
+      dependencies.reranker === undefined
+        ? createDefaultReranker(env)
+        : dependencies.reranker,
     mirrorRoot: defaultMirrorRoot(env),
     rgTimeoutMs: timeoutFromEnv(env.RG_TIMEOUT_MS, DEFAULT_RG_TIMEOUT_MS),
   });
@@ -205,6 +208,7 @@ function timeoutFromEnv(value: string | undefined, fallback: number): number {
   return parsed;
 }
 
+export { rerankSettings, type RerankUsage } from "./rerank-policy.js";
 export { RetrievalError } from "./errors.js";
 export type { RetrievalErrorCode, RetrievalMode } from "./errors.js";
 export type { ChunkCandidate, SearchHit } from "./hit.js";

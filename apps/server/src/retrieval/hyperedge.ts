@@ -1,12 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { DbClient, DbTransaction } from "../storage/db.js";
 import { toRetrievalError } from "./errors.js";
-import {
-  type ChunkCandidate,
-  type ChunkRow,
-  type SearchHit,
-  candidateFromRow,
-} from "./hit.js";
+import { type ChunkRow, type SearchHit, candidateFromRow } from "./hit.js";
 import {
   type SearchScope,
   applyHnswSettings,
@@ -28,14 +23,14 @@ interface HyperedgeSearchInput {
   query: string;
   queryVector: number[];
   topK: number;
-  reranker: Reranker;
+  reranker: Reranker | null;
 }
 
 export async function hyperedgeSearch(
   input: HyperedgeSearchInput,
 ): Promise<SearchHit[]> {
   const candidateLimit = candidatePoolSize(input.topK);
-  let candidates: ChunkCandidate[];
+  let candidates: SearchHit[];
   try {
     candidates = await expandFromSeeds(input, candidateLimit);
   } catch (error) {
@@ -43,6 +38,7 @@ export async function hyperedgeSearch(
   }
   return await rerankCandidates({
     reranker: input.reranker,
+    tenantId: input.scope.tenantId,
     mode: "hyperedge",
     query: input.query,
     candidates,
@@ -53,7 +49,7 @@ export async function hyperedgeSearch(
 async function expandFromSeeds(
   input: HyperedgeSearchInput,
   limit: number,
-): Promise<ChunkCandidate[]> {
+): Promise<SearchHit[]> {
   return await input.db.transaction(async (tx) => {
     await applyHnswSettings(tx, limit);
     const seedEventIds = await selectSeedEvents(tx, input);
@@ -63,7 +59,7 @@ async function expandFromSeeds(
     }
     const linkedEntityIds = await selectEventEntityIds(tx, seedEventIds);
     const entityIds = [...new Set([...seedEntityIds, ...linkedEntityIds])];
-    const result = await tx.execute<ChunkRow>(sql`
+    const result = await tx.execute<ChunkRow & { shared_count: number }>(sql`
       with neighbour_event as (
         select ee.event_id, count(distinct ee.entity_id)::int as shared_count
         from event_entities ee
@@ -75,16 +71,19 @@ async function expandFromSeeds(
         union all
         select seed.id, 0 from unnest(${uuidList(seedEventIds)}) as seed(id)
       )
-      select c.id as chunk_id, c.document_id, c.source_id, c.content, c.anchor
+      select c.id as chunk_id, c.document_id, c.source_id, c.content, c.anchor, max(ce.shared_count) as shared_count
       from candidate_event ce
       join events ev on ev.id = ce.event_id and ev.is_active = true
       join chunks c on c.id = ev.chunk_id and c.is_active = true
       where ${scopePredicate("c", input.scope)}
       group by c.id, c.document_id, c.source_id, c.content, c.anchor
-      order by max(ce.shared_count) desc, c.id
+      order by shared_count desc, c.id
       limit ${limit}
     `);
-    return result.rows.map(candidateFromRow);
+    return result.rows.map((row) => ({
+      ...candidateFromRow(row),
+      score: row.shared_count,
+    }));
   });
 }
 

@@ -282,6 +282,23 @@ export const evalReportSchema = z.object({
       embedding: nonEmptyString.nullable(),
       rerank: nonEmptyString.nullable(),
     }),
+    rerank: z
+      .object({
+        mode: z.enum(["always", "off"]),
+        maxCandidates: z.number().int().positive().nullable(),
+        maxRequests: z.number().int().nonnegative().nullable(),
+        cacheEnabled: z.boolean(),
+        usage: z
+          .object({
+            requests: z.number().int().nonnegative(),
+            documents: z.number().int().nonnegative(),
+            reportedTokens: z.number().int().nonnegative(),
+            unreportedRequests: z.number().int().nonnegative(),
+            cacheHits: z.number().int().nonnegative(),
+          })
+          .nullable(),
+      })
+      .optional(),
     agentRefusalThreshold: nonEmptyString.nullable(),
     ingest: evalIngestSummarySchema,
   }),

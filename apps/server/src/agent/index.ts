@@ -12,6 +12,7 @@ export {
   type DefaultAgentDependencies,
   createAgentService,
   createDefaultAgentService,
+  requireRerankForAsk,
 } from "./service.js";
 export {
   type OpenAiCompatibleRuntime,

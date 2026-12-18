@@ -979,6 +979,13 @@ describe("CLI domain error exit codes", () => {
       inject: retrievalFailure("hyperedge_failed", "hyperedge"),
     },
     {
+      code: "rerank_budget_exhausted",
+      exit: 6,
+      retryable: false,
+      argv: searchArgv,
+      inject: retrievalFailure("rerank_budget_exhausted", "hybrid"),
+    },
+    {
       code: "rerank_failed",
       exit: 7,
       retryable: true,

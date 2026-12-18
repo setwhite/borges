@@ -68,6 +68,8 @@ function retrievalStatus(code: RetrievalError["code"]): number {
     case "rg_invalid_pattern":
     case "rg_sandbox_escape":
       return 400;
+    case "rerank_budget_exhausted":
+      return 429;
     case "rg_unavailable":
       return 503;
     case "rg_timeout":

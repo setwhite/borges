@@ -118,7 +118,7 @@ class SharedEntityExtractor implements HyperedgeExtractor {
 interface CorpusOptions {
   aclTags?: string[] | undefined;
   embedding?: TokenEmbeddingProvider | undefined;
-  reranker?: Reranker | undefined;
+  reranker?: Reranker | null | undefined;
   parser?: ParserWorker | undefined;
   rgPath?: string | undefined;
   rgTimeoutMs?: number | undefined;
@@ -229,7 +229,8 @@ async function writeCaseFile(
 async function seedCorpus(options: CorpusOptions = {}): Promise<Corpus> {
   const sourceId = await createSource(true);
   const embedding = options.embedding ?? new TokenEmbeddingProvider();
-  const reranker = options.reranker ?? new OverlapReranker();
+  const reranker =
+    options.reranker === undefined ? new OverlapReranker() : options.reranker;
   const ingestion = createIngestionService({
     actor: {
       tenantId: "default",
@@ -365,6 +366,39 @@ afterAll(async () => {
 });
 
 describe("RetrievalSeam", () => {
+  it("keeps RRF scores and shared entity counts without a reranker", async () => {
+    const corpus = await seedCorpus({ reranker: null });
+    const hybrid = await corpus.search({
+      mode: "hybrid",
+      query: PDF_TOKEN,
+      topK: 1,
+    });
+    expect(hybrid).toHaveLength(1);
+    expect(hybrid[0]?.content).toBe(PDF_TEXT);
+    expect(hybrid[0]?.score).toBeCloseTo(2 / 61);
+    const linked = await corpus.search({
+      mode: "hyperedge",
+      query: SHARED_ENTITY,
+      topK: 2,
+    });
+    expect(linked.map((hit) => hit.score)).toEqual([1, 1]);
+  });
+
+  it("caps fused or expanded candidates but never truncates below topK", async () => {
+    const reranker = Object.assign(new OverlapReranker(), { maxCandidates: 2 });
+    const corpus = await seedCorpus({ reranker });
+    for (const mode of ["hybrid", "hyperedge"] as const) {
+      for (const topK of [1, 3]) {
+        const hits = await corpus.search({ mode, query: PDF_TOKEN, topK });
+        expect(hits).toHaveLength(topK);
+        const call = reranker.calls.at(-1);
+        expect(call?.tenantId).toBe("default");
+        expect(call?.documents).toHaveLength(Math.max(2, topK));
+        if (mode === "hybrid") expect(call?.documents[0]).toBe(PDF_TEXT);
+      }
+    }
+  });
+
   it("returns page, time and line anchors with verbatim chunk content in hybrid mode", async () => {
     const corpus = await seedCorpus();
 

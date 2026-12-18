@@ -5,6 +5,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { eq } from "drizzle-orm";
+import { requireRerankForAsk } from "../src/agent/index.js";
 import { requireMaintenanceKey } from "../src/contracts/access.js";
 import {
   EVAL_SOURCE_IDS,
@@ -17,6 +18,7 @@ import {
   runEval,
   sanitizeEvalReport,
 } from "../src/eval/index.js";
+import { rerankSettings } from "../src/retrieval/index.js";
 import { createAppRuntime } from "../src/runtime.js";
 import type { DbClient } from "../src/storage/db.js";
 import { sources } from "../src/storage/schema.js";
@@ -43,6 +45,8 @@ async function main(): Promise<void> {
   });
 
   const mode = parseMode(values.mode);
+  if (mode === "full") requireRerankForAsk(process.env);
+  const rerank = rerankSettings(process.env);
   const lang = parseLang(values.lang);
   const topK = parseTopK(values["top-k"]);
   const datasetDir = path.resolve(repoRoot, values.dataset ?? DEFAULT_DATASET);
@@ -86,7 +90,15 @@ async function main(): Promise<void> {
         models: {
           llm: process.env.LLM_MODEL ?? null,
           embedding: process.env.EMBEDDING_MODEL ?? null,
-          rerank: process.env.RERANK_MODEL ?? null,
+          rerank:
+            rerank.mode === "off" ? null : (process.env.RERANK_MODEL ?? null),
+        },
+        rerank: {
+          mode: rerank.mode,
+          maxCandidates: rerank.maxCandidates,
+          maxRequests: rerank.maxRequests,
+          cacheEnabled: rerank.mode !== "off" && !!rerank.cacheDir,
+          usage: runtime.rerankUsage,
         },
         agentRefusalThreshold:
           process.env.AGENT_REFUSAL_THRESHOLD?.trim() || "0.2",
@@ -133,6 +145,7 @@ function printSummary(
   sanitize: boolean,
 ): void {
   const metrics = report.overall;
+  console.log(`rerank ${JSON.stringify(report.run.rerank)}`);
   console.log(
     `eval ${report.dataset.name} mode=${report.run.mode} lang=${report.run.lang} topK=${report.run.topK} questions=${metrics.questions} (answerable=${metrics.answerable} out_of_corpus=${metrics.outOfCorpus})`,
   );

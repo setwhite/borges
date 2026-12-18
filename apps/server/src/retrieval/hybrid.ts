@@ -24,7 +24,7 @@ interface HybridSearchInput {
   query: string;
   queryVector: number[];
   topK: number;
-  reranker: Reranker;
+  reranker: Reranker | null;
 }
 
 export async function hybridSearch(
@@ -43,6 +43,7 @@ export async function hybridSearch(
   }
   return await rerankCandidates({
     reranker: input.reranker,
+    tenantId: input.scope.tenantId,
     mode: "hybrid",
     query: input.query,
     candidates: fuseByReciprocalRank([lexical.value, dense.value]),
@@ -84,7 +85,7 @@ async function denseCandidates(
   });
 }
 
-function fuseByReciprocalRank(lists: ChunkCandidate[][]): ChunkCandidate[] {
+function fuseByReciprocalRank(lists: ChunkCandidate[][]): SearchHit[] {
   const fused = new Map<string, { candidate: ChunkCandidate; score: number }>();
   for (const list of lists) {
     list.forEach((candidate, index) => {
@@ -99,5 +100,5 @@ function fuseByReciprocalRank(lists: ChunkCandidate[][]): ChunkCandidate[] {
         right.score - left.score ||
         left.candidate.chunkId.localeCompare(right.candidate.chunkId),
     )
-    .map((entry) => entry.candidate);
+    .map(({ candidate, score }) => ({ ...candidate, score }));
 }

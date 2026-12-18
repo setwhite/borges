@@ -112,7 +112,7 @@ describe("authenticated runtime", () => {
   let otherDoc: string;
   const faux = fauxProvider();
 
-  function local(key?: string) {
+  function local(key?: string, overrides: NodeJS.ProcessEnv = {}) {
     const r = createAppRuntime({
       env: {
         DATABASE_URL:
@@ -128,6 +128,7 @@ describe("authenticated runtime", () => {
         RERANK_API_KEY: "stub",
         RERANK_BASE_URL: "https://stub.invalid",
         RERANK_MODEL: "test",
+        ...overrides,
       },
     });
     runtimes.push(r);
@@ -293,6 +294,76 @@ describe("authenticated runtime", () => {
     }
     expect(faux.state.callCount).toBe(calls);
     expect(sent).toEqual([]);
+  });
+
+  it("supports retrieval without rerank credentials, blocking ask before inference", async () => {
+    const r = local(reader.key, { RERANK_MODE: "off", RERANK_API_KEY: "" });
+    const payload = { query: "retention", sourceIds: [publicId] };
+    const calls = faux.state.callCount;
+    await expect(r.deps.agent.ask(payload)).rejects.toMatchObject({
+      code: "model_config_invalid",
+      message: expect.stringContaining("RERANK_MODE=off"),
+    });
+    expect(faux.state.callCount).toBe(calls);
+    expect(sent).toEqual([]);
+    const hits = await r.deps.retrieval.search({
+      ...payload,
+      mode: "hybrid",
+      topK: 5,
+    });
+    expect(hits.map((hit) => hit.content)).toEqual(["retention publicpolicy"]);
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0] ?? "")).toHaveProperty("input");
+    expect(r.rerankUsage).toBeNull();
+  });
+
+  it("shares one request budget across searches and agent rg verification", async () => {
+    const r = local(reader.key, { RERANK_MAX_REQUESTS: "1" });
+    const payload = { query: "retention", sourceIds: [publicId] };
+    const [hit] = await r.deps.retrieval.search({
+      ...payload,
+      mode: "hybrid",
+      topK: 1,
+    });
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("search_rg", { query: "retention" })),
+      fauxAssistantMessage(
+        JSON.stringify({
+          answer: "policy",
+          refused: false,
+          citationChunkIds: [hit?.chunkId],
+        }),
+      ),
+    ]);
+    await expect(r.deps.agent.ask(payload)).rejects.toMatchObject({
+      code: "rerank_budget_exhausted",
+    });
+    expect(r.rerankUsage).toMatchObject({
+      requests: 1,
+      documents: 1,
+      unreportedRequests: 1,
+    });
+    expect(sent).toHaveLength(2);
+  });
+
+  it("returns 429 instead of silently falling back when no requests remain", async () => {
+    const restricted = await local(reader.key, {
+      RERANK_MAX_REQUESTS: "0",
+    }).http();
+    try {
+      const result = await restricted.inject({
+        method: "POST",
+        url: "/search",
+        headers: headers(reader.key),
+        payload: { mode: "hybrid", query: "retention", sourceIds: [publicId] },
+      });
+      expect(result.statusCode, result.body).toBe(429);
+      expect(result.json().error.code).toBe("rerank_budget_exhausted");
+      expect(sent).toHaveLength(1);
+      expect(JSON.parse(sent[0] ?? "")).toHaveProperty("input");
+    } finally {
+      await restricted.close();
+    }
   });
 
   it("filters evidence before reranking and preserves the reader scope across tool calls", async () => {

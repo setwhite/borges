@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { and, eq, sql } from "drizzle-orm";
-import type { AskResponse } from "../src/agent/index.js";
+import { type AskResponse, requireRerankForAsk } from "../src/agent/index.js";
 import { requireMaintenanceKey } from "../src/contracts/access.js";
 import type { IngestionJobView } from "../src/ingestion/index.js";
 import type { SearchHit } from "../src/retrieval/index.js";
@@ -88,6 +88,7 @@ await main();
 
 async function main(): Promise<void> {
   loadDotEnv();
+  requireRerankForAsk(process.env);
   requireMaintenanceKey(process.env);
   const health = await preflight();
   const failures: string[] = [];

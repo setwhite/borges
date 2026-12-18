@@ -4,9 +4,16 @@ import {
   type RetrievalMode,
   toRetrievalError,
 } from "./errors.js";
-import type { ChunkCandidate, SearchHit } from "./hit.js";
+import type { SearchHit } from "./hit.js";
+import {
+  type RerankControls,
+  type RerankUsage,
+  createRerankPolicy,
+  rerankSettings,
+} from "./rerank-policy.js";
 
 export interface RerankInput {
+  tenantId?: string;
   mode: RetrievalMode;
   query: string;
   documents: string[];
@@ -18,10 +25,11 @@ export interface RerankScore {
 }
 
 export interface Reranker {
+  readonly maxCandidates?: number | null;
   rerank(input: RerankInput): Promise<RerankScore[]>;
 }
 
-export interface OpenAiRerankConfig {
+export interface OpenAiRerankConfig extends RerankControls {
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -29,7 +37,15 @@ export interface OpenAiRerankConfig {
   fetchImpl?: typeof fetch;
 }
 
+const tokenCount = z.number().int().nonnegative();
 const RerankResponseSchema = z.object({
+  usage: z.object({ total_tokens: tokenCount }).optional().catch(undefined),
+  meta: z
+    .object({
+      tokens: z.object({ input_tokens: tokenCount, output_tokens: tokenCount }),
+    })
+    .optional()
+    .catch(undefined),
   results: z
     .array(
       z.object({
@@ -40,69 +56,86 @@ const RerankResponseSchema = z.object({
     .min(1),
 });
 
-export function createOpenAiReranker(config: OpenAiRerankConfig): Reranker {
+export function createOpenAiReranker(config: OpenAiRerankConfig) {
+  const policy = createRerankPolicy(config);
   const endpoint = resolveRerankEndpoint(config.baseUrl);
   const timeoutMs = config.timeoutMs ?? 30_000;
   const fetchImpl = config.fetchImpl ?? fetch;
   return {
-    rerank: async (input) => {
+    maxCandidates: config.maxCandidates ?? null,
+    get usage() {
+      return policy.usage;
+    },
+    rerank: async (input: RerankInput) => {
       if (input.documents.length === 0) {
         return [];
       }
-      const response = await request(
-        () =>
-          fetchImpl(endpoint, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              authorization: `Bearer ${config.apiKey}`,
-            },
-            body: JSON.stringify({
-              model: config.model,
-              query: input.query,
-              documents: input.documents,
-              top_n: input.documents.length,
+      const body = JSON.stringify({
+        model: config.model,
+        query: input.query,
+        documents: input.documents,
+        top_n: input.documents.length,
+      });
+      return policy.run(input, endpoint, body, async () => {
+        const response = await request(
+          () =>
+            fetchImpl(endpoint, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: `Bearer ${config.apiKey}`,
+              },
+              body,
+              signal: AbortSignal.timeout(timeoutMs),
             }),
-            signal: AbortSignal.timeout(timeoutMs),
-          }),
-        input.mode,
-      );
-      if (!response.ok) {
-        throw new RetrievalError(
-          "rerank_failed",
           input.mode,
-          `rerank request failed with status ${response.status}${await responseDetail(response)}`,
         );
-      }
-      const payload = await request(() => response.json(), input.mode);
-      const parsed = RerankResponseSchema.safeParse(payload);
-      if (!parsed.success) {
-        throw new RetrievalError(
-          "rerank_failed",
-          input.mode,
-          `rerank response has an invalid shape: ${parsed.error.message}`,
-        );
-      }
-      for (const result of parsed.data.results) {
-        if (result.index >= input.documents.length) {
+        if (!response.ok) {
           throw new RetrievalError(
             "rerank_failed",
             input.mode,
-            `rerank response index out of range: ${result.index}`,
+            `rerank request failed with status ${response.status}${await responseDetail(response)}`,
           );
         }
-      }
-      return parsed.data.results.map((result) => ({
-        index: result.index,
-        score: result.relevance_score,
-      }));
+        const payload = await request(() => response.json(), input.mode);
+        const parsed = RerankResponseSchema.safeParse(payload);
+        if (!parsed.success) {
+          throw new RetrievalError(
+            "rerank_failed",
+            input.mode,
+            `rerank response has an invalid shape: ${parsed.error.message}`,
+          );
+        }
+        for (const result of parsed.data.results) {
+          if (result.index >= input.documents.length) {
+            throw new RetrievalError(
+              "rerank_failed",
+              input.mode,
+              `rerank response index out of range: ${result.index}`,
+            );
+          }
+        }
+        const tokens = parsed.data.meta?.tokens;
+        return {
+          tokens:
+            parsed.data.usage?.total_tokens ??
+            (tokens ? tokens.input_tokens + tokens.output_tokens : undefined),
+          scores: parsed.data.results.map((result) => ({
+            index: result.index,
+            score: result.relevance_score,
+          })),
+        };
+      });
     },
   };
 }
 
 export function createDefaultReranker(
   env: NodeJS.ProcessEnv = process.env,
-): Reranker {
+  onUsage?: (usage: RerankUsage) => void,
+) {
+  const settings = rerankSettings(env);
+  if (settings.mode === "off") return null;
   const baseUrl = env.RERANK_BASE_URL;
   const apiKey = env.RERANK_API_KEY;
   const model = env.RERANK_MODEL;
@@ -112,6 +145,8 @@ export function createDefaultReranker(
     );
   }
   return createOpenAiReranker({
+    ...settings,
+    ...(onUsage ? { onUsage } : {}),
     baseUrl,
     apiKey,
     model,
@@ -120,10 +155,11 @@ export function createDefaultReranker(
 }
 
 interface RerankCandidatesInput {
-  reranker: Reranker;
+  reranker: Reranker | null;
+  tenantId: string;
   mode: RetrievalMode;
   query: string;
-  candidates: ChunkCandidate[];
+  candidates: SearchHit[];
   topK: number;
 }
 
@@ -133,12 +169,19 @@ export async function rerankCandidates(
   if (input.candidates.length === 0) {
     return [];
   }
+  if (!input.reranker) return input.candidates.slice(0, input.topK);
+  const limit = input.reranker.maxCandidates;
+  const candidates =
+    limit == null
+      ? input.candidates
+      : input.candidates.slice(0, Math.max(input.topK, limit));
   let scores: RerankScore[];
   try {
     scores = await input.reranker.rerank({
       mode: input.mode,
       query: input.query,
-      documents: input.candidates.map((candidate) => candidate.content),
+      tenantId: input.tenantId,
+      documents: candidates.map((candidate) => candidate.content),
     });
   } catch (error) {
     throw toRetrievalError(error, "rerank_failed", input.mode);
@@ -152,7 +195,7 @@ export async function rerankCandidates(
   }
   return scores
     .flatMap((score) => {
-      const candidate = input.candidates[score.index];
+      const candidate = candidates[score.index];
       return candidate ? [{ candidate, score }] : [];
     })
     .sort(

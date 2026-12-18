@@ -14,6 +14,31 @@ function rerankResponse(): Response {
 }
 
 describe("createOpenAiReranker", () => {
+  it("counts SiliconFlow text tokens without double counting billed units", async () => {
+    const reranker = createOpenAiReranker({
+      baseUrl: "https://rerank.example/v1",
+      apiKey: "test-key",
+      model: "BAAI/bge-reranker-v2-m3",
+      fetchImpl: async () =>
+        Response.json({
+          results: [{ index: 0, relevance_score: 0.75 }],
+          meta: {
+            tokens: { input_tokens: 40, output_tokens: 2, image_tokens: 0 },
+            billed_units: { input_tokens: 40, output_tokens: 2 },
+          },
+        }),
+    });
+    await reranker.rerank({
+      mode: "hybrid",
+      query: "query",
+      documents: ["first"],
+    });
+    expect(reranker.usage).toMatchObject({
+      reportedTokens: 42,
+      unreportedRequests: 0,
+    });
+  });
+
   it("appends /rerank when the base url does not name the endpoint", async () => {
     const urls: string[] = [];
     const fetchImpl: typeof fetch = async (input) => {
