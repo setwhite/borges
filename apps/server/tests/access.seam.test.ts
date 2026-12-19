@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import {
   afterAll,
@@ -29,8 +29,14 @@ import {
 } from "../src/contracts/access.js";
 import { createCli, createMcpServer } from "../src/interfaces/index.js";
 import { type AppRuntime, createAppRuntime } from "../src/runtime.js";
-import { chunks, documents, sources } from "../src/storage/schema.js";
+import {
+  chunks,
+  documents,
+  ingestionJobs,
+  sources,
+} from "../src/storage/schema.js";
 
+const demo = process.env.BORGES_DEMO === "1";
 const tenant = randomUUID();
 const otherTenant = randomUUID();
 function credential(
@@ -194,6 +200,24 @@ describe("authenticated runtime", () => {
       streamFn: models.streamSimple.bind(models),
     });
     a = local(admin.key);
+    if (demo) {
+      const url = URL.parse(process.env.DATABASE_URL ?? "");
+      if (
+        !url ||
+        !["postgres:", "postgresql:"].includes(url.protocol) ||
+        !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
+        !/^\/borges_(demo|eval)_[a-z0-9_]+$/.test(url.pathname) ||
+        url.search ||
+        url.hash
+      )
+        throw new Error(
+          "Use a local borges_demo_* or borges_eval_* database without URL options",
+        );
+      const { rows } = await a.database.db.execute(
+        sql`select current_database() as name`,
+      );
+      expect(rows[0]?.name).toBe(url.pathname.slice(1));
+    }
     b = local(foreign.key);
     writer = local(editor.key);
     app = await a.http();
@@ -625,6 +649,136 @@ describe("authenticated runtime", () => {
       writer.deps.ingestion.getChunk({ chunkId: nextId }),
     ).rejects.toMatchObject({ code: "resource_not_found" });
     await expect(get()).rejects.toMatchObject({ code: "resource_not_found" });
+  });
+
+  it("citation demo: recovers an interrupted revision and revokes stale citations", async () => {
+    const sourceId = await source(a, ["legal"]);
+    const file = path.join(root, "差旅制度.txt");
+    const first = "差旅报销期限为 30 天。";
+    const revised = "差旅报销期限为 15 天。";
+    const actor = local(admin.key, { RERANK_MODE: "off" });
+    const steps: string[] = [];
+
+    async function run(runtime: AppRuntime, ...args: string[]) {
+      let stdout = "";
+      let stderr = "";
+      const cli = createCli(runtime.deps, {
+        stdout: (msg) => {
+          stdout += msg;
+        },
+        stderr: (msg) => {
+          stderr += msg;
+        },
+      });
+      const code = await cli.run(args);
+      expect(code, stderr).toBe(0);
+      return JSON.parse(stdout).data;
+    }
+    const read = (id: string, key = admin.key) =>
+      app.inject({ url: `/chunks/${id}`, headers: headers(key) });
+    const current = async (version: number, content: string) => {
+      const docs = await run(
+        actor,
+        "documents",
+        "list",
+        "--source-id",
+        sourceId,
+      );
+      expect(docs).toMatchObject([
+        { title: "差旅制度.txt", version, isActive: true },
+      ]);
+      const hits = await run(
+        actor,
+        "search",
+        "--mode",
+        "rg",
+        "--query",
+        "报销期限",
+        "--source-id",
+        sourceId,
+      );
+      expect(hits).toMatchObject([{ documentId: docs[0].documentId, content }]);
+      const result = await read(hits[0].chunkId);
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({
+        content,
+        version,
+        anchor: hits[0].anchor,
+      });
+      steps.push(
+        `documents list → v${docs[0].version}；按分块 ID 查看原文 → ${result.json().content}`,
+      );
+      return hits[0].chunkId as string;
+    };
+
+    expect((await app.inject({ url: "/viewer" })).statusCode).toBe(200);
+    const ingest = ["ingest", "--source-id", sourceId, "--file", file];
+    await writeFile(file, first);
+    expect(await run(actor, ...ingest)).toMatchObject({ status: "READY" });
+    const oldId = await current(1, first);
+
+    await writeFile(file, revised);
+    const { jobId } = await run(actor, ...ingest, "--async");
+    await rm(file);
+    const inspect = () => run(actor, "jobs", "get", "--job-id", jobId);
+    const queued = await inspect();
+    expect(queued.status).toBe("PENDING");
+    steps.push(`jobs get → ${queued.status}；已移除提交时的原文件。`);
+
+    // Lose the lease while the first worker awaits its embedding, before it can publish.
+    const embed = globalThis.fetch;
+    const interrupted = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementationOnce(async (...args) => {
+        const expired = await a.database.db
+          .update(ingestionJobs)
+          .set({ leaseUntil: new Date(0) })
+          .where(
+            and(
+              eq(ingestionJobs.id, jobId),
+              eq(ingestionJobs.tenantId, tenant),
+              eq(ingestionJobs.status, "INDEXING"),
+            ),
+          )
+          .returning({ id: ingestionJobs.id });
+        expect(expired).toEqual([{ id: jobId }]);
+        return embed(...args);
+      });
+    try {
+      const worker = local(admin.key);
+      expect(await run(worker, "worker", "--once")).toMatchObject({
+        jobId,
+        status: "INDEXING",
+      });
+    } finally {
+      interrupted.mockRestore();
+    }
+    const stalled = await inspect();
+    expect(stalled.status).toBe("INDEXING");
+    steps.push(
+      `模拟索引期间租约过期；jobs get → ${stalled.status}，旧版仍可读。`,
+    );
+    expect(await current(1, first)).toBe(oldId);
+
+    const replacement = local(admin.key);
+    expect(await run(replacement, "worker", "--once")).toMatchObject({
+      jobId,
+      status: "READY",
+    });
+    const ready = await inspect();
+    expect(ready.status).toBe("READY");
+    steps.push(`新执行器从快照接管；jobs get → ${ready.status}。`);
+    const newId = await current(2, revised);
+    const stale = await read(oldId);
+    const denied = await read(newId, reader.key);
+    expect(stale.statusCode).toBe(404);
+    expect(stale.json().error.code).toBe("resource_not_found");
+    expect(denied.statusCode).toBe(stale.statusCode);
+    expect(denied.json()).toEqual(stale.json());
+    steps.push(
+      `旧引用和无权读取的新版均返回 ${denied.statusCode} ${denied.json().error.code}。`,
+    );
+    if (demo) console.log(steps.join("\n"));
   });
 
   it("protects jobs and deletion even when the caller knows IDs", async () => {

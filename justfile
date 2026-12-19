@@ -19,6 +19,9 @@ check-deadcode:
     pnpm exec knip
     cd workers/parser && uv run vulture src
 
+demo:
+    @DATABASE_URL="${BORGES_DEMO_DATABASE_URL:?Set BORGES_DEMO_DATABASE_URL to a local isolated database}" BORGES_DEMO=1 pnpm --filter @borges/server exec vitest run tests/access.seam.test.ts -t "citation demo"
+
 smoke-e2e:
     pnpm --filter @borges/server run build
     pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
