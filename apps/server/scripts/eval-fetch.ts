@@ -17,13 +17,13 @@ import {
   type EvalDataset,
   type EvalSource,
   composeEvalDataset,
+  loadEvalDataset,
   transformMultiHopRagDataset,
   transformRgbDataset,
 } from "../src/eval/index.js";
 
-const DEFAULT_OUT = "evals/cache/bilingual-v1";
 const DEFAULT_SEED = 42;
-const DATASET_NAME = "bilingual-v1";
+const BASE_DATASET = "bilingual-v1";
 const EN_DISTRACTOR_COUNT = 40;
 const CURL_TIMEOUT_MS = 320_000;
 
@@ -80,7 +80,8 @@ async function main(): Promise<void> {
   const repoRoot = findRepoRoot(process.cwd());
   const { values } = parseArgs({
     options: {
-      out: { type: "string", default: DEFAULT_OUT },
+      out: { type: "string" },
+      "with-provenance": { type: "boolean", default: false },
       seed: { type: "string", default: String(DEFAULT_SEED) },
       refresh: { type: "boolean", default: false },
     },
@@ -91,11 +92,26 @@ async function main(): Promise<void> {
   if (!Number.isInteger(seed)) {
     throw new Error(`--seed must be an integer, received ${values.seed}`);
   }
-  const outDir = path.resolve(repoRoot, values.out);
+  const includeProvenance = values["with-provenance"];
+  const datasetName = includeProvenance
+    ? `${BASE_DATASET}-provenance`
+    : BASE_DATASET;
+  const outDir = path.resolve(
+    repoRoot,
+    values.out ?? `evals/cache/${datasetName}`,
+  );
+  if (existsSync(path.join(outDir, "dataset.json"))) {
+    const existing = await loadEvalDataset(outDir);
+    if (existing.name !== datasetName) {
+      throw new Error(
+        `cannot replace ${existing.name} with ${datasetName}; use a separate --out directory`,
+      );
+    }
+  }
   const rawDir = path.join(outDir, "raw");
   const proxy = proxyFromEnv();
 
-  console.log(`eval-fetch dataset=${DATASET_NAME} seed=${seed}`);
+  console.log(`eval-fetch dataset=${datasetName} seed=${seed}`);
   console.log(`  source cache: ${relative(repoRoot, rawDir)}`);
 
   const [refineText, intervalText, corpusText, questionsText] =
@@ -144,9 +160,10 @@ async function main(): Promise<void> {
     questions,
     seed,
     distractorCount: EN_DISTRACTOR_COUNT,
+    includeProvenance,
   });
   const composed = composeEvalDataset({
-    name: DATASET_NAME,
+    name: datasetName,
     seed,
     sources: SOURCES,
     drafts: [chinese, english],
@@ -330,8 +347,9 @@ function printSummary(
     );
   }
   console.log(`wrote ${relative(repoRoot, outDir)}/dataset.json`);
+  const datasetArg = `--dataset "${relative(repoRoot, outDir)}"`;
   console.log(
-    "next: just eval-retrieval  (retrieval only)  or  just eval  (full)",
+    `next (isolated database): just eval-retrieval ${datasetArg} or just eval ${datasetArg}`,
   );
 }
 

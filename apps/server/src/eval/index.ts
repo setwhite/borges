@@ -29,15 +29,19 @@ export {
   type DraftDocument,
   type EvalCorpusFile,
   type EvalDatasetDraft,
-  type MultiHopTransformInput,
-  type MultiHopTransformOptions,
+  composeEvalDataset,
+} from "./transform.js";
+export {
   type RgbTransformInput,
   type RgbTransformOptions,
-  composeEvalDataset,
-  normalizeWhitespace,
-  transformMultiHopRagDataset,
   transformRgbDataset,
-} from "./transform.js";
+} from "./rgb.js";
+export {
+  type MultiHopTransformInput,
+  type MultiHopTransformOptions,
+  transformMultiHopRagDataset,
+} from "./multiHopRag.js";
+export { normalizeWhitespace } from "./sampling.js";
 
 export {
   EVAL_METRIC_NOTES,

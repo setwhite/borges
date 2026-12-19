@@ -345,7 +345,7 @@ describe("RGB transform", () => {
   });
 });
 
-function multiHopCorpus(): Record<string, unknown>[] {
+function multiHopCorpus() {
   return [
     {
       title: "Alpha report",
@@ -483,6 +483,64 @@ describe("MultiHop-RAG transform", () => {
     expect(draft.documents).toHaveLength(evidenceTitles.size + 1);
   });
 
+  it("adds publication details to evidence and distractors without changing the sample", () => {
+    const corpus = multiHopCorpus().map((record, index) => ({
+      ...record,
+      source: `Publisher ${index}`,
+      published_at: `2023-10-0${index + 1}T16:00:00+08:00`,
+    }));
+    const options = {
+      corpus,
+      questions: multiHopQuestions(),
+      seed: 42,
+      multiHopCount: 3,
+      outOfCorpusCount: 2,
+      distractorCount: 1,
+    };
+    const baseline = transformMultiHopRagDataset(options);
+    expect(baseline).toEqual(
+      transformMultiHopRagDataset({ ...options, corpus: multiHopCorpus() }),
+    );
+    const enriched = transformMultiHopRagDataset({
+      ...options,
+      includeProvenance: true,
+    });
+    expect(enriched.questions).toEqual(baseline.questions);
+    expect(enriched.documents).toEqual(
+      baseline.documents.map((document) => {
+        const article = corpus.find(({ title }) =>
+          document.text.startsWith(`# ${title}\n`),
+        );
+        if (!article) throw new Error("missing fixture article");
+        return {
+          ...document,
+          text: document.text.replace(
+            "\n\n",
+            `\nSource: ${article.source}\nPublished: ${article.published_at}\n\n`,
+          ),
+        };
+      }),
+    );
+  });
+
+  it.each([
+    { source: "  ", published_at: "2023-10-01T00:00:00Z" },
+    { source: "Publisher", published_at: "not a date" },
+    { source: "Publisher", published_at: undefined },
+  ])("rejects invalid publication details when requested: %o", (details) => {
+    expect(() =>
+      transformMultiHopRagDataset({
+        corpus: multiHopCorpus().map((record) => ({ ...record, ...details })),
+        questions: multiHopQuestions(),
+        seed: 42,
+        multiHopCount: 3,
+        outOfCorpusCount: 2,
+        distractorCount: 1,
+        includeProvenance: true,
+      }),
+    ).toThrow(/source|published_at/);
+  });
+
   it("selects 40 distractors and prefers matching categories", () => {
     const baseCorpus = multiHopCorpus().map((record, index) => ({
       ...record,
@@ -555,6 +613,27 @@ describe("composeEvalDataset", () => {
       );
     }
     expect(evalDatasetSchema.safeParse(composed.dataset).success).toBe(true);
+  });
+
+  it("sorts corpus files with their manifest entries but preserves question order", () => {
+    const { dataset, files } = composeEvalDataset({
+      name: "unit",
+      seed: 42,
+      sources: SOURCES,
+      drafts: ["z", "a"].map((title) => ({
+        documents: [{ title, lang: "zh", text: `body ${title}` }],
+        questions: [question({ id: `q-${title}`, expectedDocTitles: [title] })],
+      })),
+    });
+
+    expect(dataset.questions.map((entry) => entry.id)).toEqual(["q-z", "q-a"]);
+    expect(dataset.documents.map((entry) => entry.title)).toEqual(["a", "z"]);
+    expect(files).toEqual(
+      dataset.documents.map(({ path, title }) => ({
+        path,
+        text: `body ${title}`,
+      })),
+    );
   });
 
   it("rejects duplicate document titles across drafts", () => {
