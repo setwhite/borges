@@ -855,6 +855,22 @@ describe("CLI worker", () => {
     expect(calls.runNextJobs).toBe(3);
   });
 
+  it("reports the in-flight job before stopping without claiming another", async () => {
+    workerQueue = [failedJobFixture, jobFixture];
+    const controller = new AbortController();
+    onRunNextJob = () => controller.abort();
+
+    const result = await runCli(["worker"], { signal: controller.signal });
+
+    expect(result.code).toBe(0);
+    expect(calls.runNextJobs).toBe(1);
+    expect(JSON.parse(result.stdout)).toEqual({
+      ok: true,
+      data: failedJobFixture,
+    });
+    expect(result.stderr).toBe(`job ${JOB_ID} failed: parse_failed\n`);
+  });
+
   it("backs off while idle instead of spinning", async () => {
     vi.useFakeTimers();
     try {
@@ -1068,6 +1084,33 @@ describe("CLI domain error exit codes", () => {
       }
     },
   );
+
+  it("replays an ask retry with the same sources, tenant and ACL tags", async () => {
+    injected.ask = new AgentError("model_failed", "model failed");
+    const first = await runCli([
+      ...askArgv,
+      "--acl-tag",
+      "legal",
+      "--tenant-id",
+      "acme",
+      "--source-id",
+      "second-source",
+      "--acl-tag",
+      "finance",
+    ]);
+    const retry = errorBody(first.stderr).retry_argv;
+    if (!retry) throw new Error("expected a retry command");
+    injected.ask = undefined;
+    expect((await runCli(retry.slice(1))).code).toBe(0);
+
+    const expected = {
+      query: "revenue?",
+      sourceIds: [SOURCE_ID, "second-source"],
+      tenantId: "acme",
+      aclTags: ["legal", "finance"],
+    };
+    expect(calls.asks).toEqual([expected, expected]);
+  });
 
   it("maps an ingestion invalid_request from delete to exit 5 without retry_argv", async () => {
     injected.deleteDocument = new IngestionError(
