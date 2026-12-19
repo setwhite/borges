@@ -127,10 +127,8 @@ export function createDocumentVersions({
           .set({ indexProfile: profile })
           .where(eq(sources.id, input.sourceId));
       }
-      const { reusableId, baseDocumentId } = await checkWriteConflicts(
-        tx,
-        input,
-      );
+      const { reusableId, baseDocumentId, baseHasMirror } =
+        await checkWriteConflicts(tx, input);
       if (reusableId) {
         await markJobReady(tx, input.jobId, reusableId);
         return null;
@@ -182,13 +180,16 @@ export function createDocumentVersions({
           .where(eq(ingestionJobs.id, input.jobId));
       } else {
         await markJobReady(tx, input.jobId, document.id);
-        if (mirrorText !== null)
-          await writeMirrorFile({
-            mirrorRoot,
-            sourceId: input.sourceId,
-            relativePath: input.title,
-            content: mirrorText,
-          });
+        const mirror = {
+          mirrorRoot,
+          sourceId: input.sourceId,
+          relativePath: input.title,
+        };
+        if (mirrorText !== null) {
+          await writeMirrorFile({ ...mirror, content: mirrorText });
+        } else if (baseHasMirror) {
+          await deleteMirrorFile(mirror);
+        }
       }
       return stage;
     });
@@ -327,6 +328,7 @@ async function checkWriteConflicts(
       id: documents.id,
       hash: documents.contentHash,
       title: documents.title,
+      parserEngine: documents.parserEngine,
       tenantId: documents.tenantId,
       acl: documents.acl,
     })
@@ -351,10 +353,11 @@ async function checkWriteConflicts(
       throw new AccessError("forbidden");
     }
   }
+  const base = matches.find((row) => row.title === input.title);
   return {
     reusableId:
       matches.find((row) => row.hash === input.contentHash)?.id ?? null,
-    baseDocumentId:
-      matches.find((row) => row.title === input.title)?.id ?? null,
+    baseDocumentId: base?.id ?? null,
+    baseHasMirror: base?.parserEngine === DIRECT_TEXT_PARSER_ENGINE,
   };
 }

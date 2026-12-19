@@ -1348,6 +1348,71 @@ describe("IngestionService", () => {
     expect(await search("NEW_MARKER")).toEqual([]);
   });
 
+  it.each(["inline", "queued"])(
+    "retires the text mirror when a PDF replaces the same title (%s)",
+    async (mode) => {
+      const sourceId = await createSource();
+      const directory = await createCaseDirectory();
+      const title = "policy";
+      const text = await writeCaseFile(directory, "policy.md", "OLD_MARKER");
+      const pdf = await writeCaseFile(directory, "policy.pdf", "new pdf");
+      const service = createService({ parser: pdfParser(["New policy"]) });
+      const first = await service.submitDocument({
+        sourceId,
+        title,
+        filePath: text,
+      });
+      requireDocumentId(first.documentId);
+      const mirror = path.join(mirrorRoot, sourceId, title);
+      expect(await readFile(mirror, "utf8")).toBe("OLD_MARKER");
+
+      const input = { sourceId, title, filePath: pdf };
+      const job =
+        mode === "inline"
+          ? await service.submitDocument(input)
+          : await service.enqueueDocument(input);
+      if (mode === "queued") {
+        expect(await readFile(mirror, "utf8")).toBe("OLD_MARKER");
+        expect(await service.runNextJob()).toMatchObject({
+          jobId: job.jobId,
+          status: "READY",
+        });
+      }
+      const second = await service.getJob(job.jobId);
+      expect(second?.status).toBe("READY");
+      expect(await service.listDocuments({ sourceId })).toMatchObject([
+        { documentId: second?.documentId, version: 2, isActive: true },
+      ]);
+      expect(existsSync(mirror)).toBe(false);
+    },
+  );
+
+  it("rolls back a format change if it cannot remove the old mirror", async () => {
+    const sourceId = await createSource();
+    const directory = await createCaseDirectory();
+    const title = "policy";
+    const service = createService({ parser: pdfParser(["New policy"]) });
+    const first = await service.submitDocument({
+      sourceId,
+      title,
+      filePath: await writeCaseFile(directory, "policy.md", "OLD_MARKER"),
+    });
+    requireDocumentId(first.documentId);
+    const mirror = path.join(mirrorRoot, sourceId, title);
+    await rm(mirror);
+    await mkdir(mirror);
+
+    const result = await service.submitDocument({
+      sourceId,
+      title,
+      filePath: await writeCaseFile(directory, "policy.pdf", "new pdf"),
+    });
+    expect(result.status).toBe("FAILED");
+    expect(
+      await service.listDocuments({ sourceId, includeInactive: true }),
+    ).toMatchObject([{ documentId: first.documentId, isActive: true }]);
+  });
+
   it("preserves the document if active mirror cleanup fails", async () => {
     const sourceId = await createSource();
     const directory = await createCaseDirectory();
