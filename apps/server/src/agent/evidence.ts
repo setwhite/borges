@@ -97,7 +97,8 @@ async function verifyRgHits(
   } catch (error) {
     if (
       error instanceof RetrievalError &&
-      error.code === "rerank_budget_exhausted"
+      (error.code === "rerank_budget_exhausted" ||
+        error.code === "rerank_timeout")
     )
       throw error;
     throw new AgentError(

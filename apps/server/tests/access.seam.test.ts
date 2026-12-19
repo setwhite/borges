@@ -166,6 +166,9 @@ describe("authenticated runtime", () => {
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       if (!url.startsWith("https://stub.invalid/"))
         throw new Error("unexpected network destination");
+      if (url === "https://stub.invalid/timeout/rerank") {
+        throw new DOMException("rerank timed out", "TimeoutError");
+      }
       const body = JSON.parse(String(init.body));
       sent.push(String(init.body));
       if (body.input)
@@ -344,6 +347,81 @@ describe("authenticated runtime", () => {
       unreportedRequests: 1,
     });
     expect(sent).toHaveLength(2);
+  });
+
+  it("keeps rg verification timeouts distinct from other upstream failures across adapters", async () => {
+    const r = local(reader.key, {
+      RERANK_BASE_URL: "https://stub.invalid/timeout",
+    });
+    const payload = { query: "retention", sourceIds: [publicId] };
+    const [hit] = await r.deps.retrieval.search({
+      ...payload,
+      mode: "rg",
+      topK: 1,
+    });
+    if (!hit) throw new Error("missing rg fixture");
+    const { chunkId } = hit;
+    function scriptAnswer() {
+      faux.setResponses([
+        fauxAssistantMessage(
+          fauxToolCall("search_rg", { query: payload.query }),
+        ),
+        fauxAssistantMessage(
+          JSON.stringify({
+            answer: "publicpolicy",
+            refused: false,
+            citationChunkIds: [chunkId],
+          }),
+        ),
+      ]);
+    }
+
+    const http = await r.http();
+    try {
+      scriptAnswer();
+      const response = await http.inject({
+        method: "POST",
+        url: "/ask",
+        headers: headers(reader.key),
+        payload,
+      });
+      expect(response.statusCode, response.body).toBe(504);
+      expect(response.json().error.code).toBe("rerank_timeout");
+    } finally {
+      await http.close();
+    }
+
+    scriptAnswer();
+    const errors: string[] = [];
+    const cli = createCli(r.deps, { stderr: (msg) => errors.push(msg) });
+    const argv = ["ask", "--query", payload.query, "--source-id", publicId];
+    expect(await cli.run(argv)).toBe(124);
+    expect(JSON.parse(errors.join("")).error).toMatchObject({
+      code: "rerank_timeout",
+      retryable: true,
+      retry_argv: ["borges", ...argv],
+    });
+
+    scriptAnswer();
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const server = createMcpServer(r.deps);
+    const client = new Client({ name: "borges-test", version: "1" });
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const result = await client.callTool({ name: "ask", arguments: payload });
+      expect(result.isError).toBe(true);
+      expect(result.content).toMatchObject([
+        {
+          type: "text",
+          text: expect.stringContaining('"code":"rerank_timeout"'),
+        },
+      ]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 
   it("returns 429 instead of silently falling back when no requests remain", async () => {

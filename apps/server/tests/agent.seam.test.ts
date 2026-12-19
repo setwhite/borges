@@ -287,7 +287,11 @@ describe("AgentService", () => {
     ]);
   });
 
-  it.each(["index_profile_mismatch", "rerank_budget_exhausted"] as const)(
+  it.each([
+    "index_profile_mismatch",
+    "rerank_budget_exhausted",
+    "rerank_timeout",
+  ] as const)(
     "propagates %s instead of converting the tool error to a refusal",
     async (code) => {
       const error = new RetrievalError(code, "hybrid", "blocked");
@@ -623,7 +627,7 @@ describe("AgentService", () => {
     };
     const reranker: Reranker = {
       rerank: async () => {
-        throw new RetrievalError("rerank_timeout", "rg", "rerank timed out");
+        throw new RetrievalError("rerank_failed", "rg", "bad rerank response");
       },
     };
     const { agent } = createScriptedAgent(
@@ -655,7 +659,8 @@ describe("AgentService", () => {
     expect(error).toMatchObject({ code: "rerank_failed" });
     expect((error as AgentError).cause).toMatchObject({
       name: "RetrievalError",
-      code: "rerank_timeout",
+      code: "rerank_failed",
+      message: "bad rerank response",
     });
   });
 

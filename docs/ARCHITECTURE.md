@@ -75,7 +75,7 @@ flowchart LR
 
 - **权限**：[信源授权](../apps/server/src/storage/access.ts)在启动智能体或检索前检查整个信源集合。[工具](../apps/server/src/agent/tools.ts)只接受查询和条数，不能改写身份或信源。[SQL 预过滤](../apps/server/src/retrieval/prefilter.ts)继续限制分块、事件和实体。任务查询和删除也检查所属信源及资源本身的可见性。
 - **检索**：保留显式的三条路径，不先造插件框架。[混合检索](../apps/server/src/retrieval/hybrid.ts)用 RRF 合并两路排名；[超边](../apps/server/src/retrieval/hyperedge.ts)沿共享实体扩展关联事件，不是任意深度的图遍历。[rg](../apps/server/src/retrieval/rg.ts)先加载范围内全部可见行锚分块，topK 不限制这一步的内存成本。对固定 topK 增加分块数和并发，记录峰值内存、P95 与查询计划，再决定是否只回查命中行。未压测前不承诺容量。
-- **问答**：[智能体](../apps/server/src/agent/service.ts)驱动 Pi 工具循环，[工具](../apps/server/src/agent/tools.ts)继承请求范围。检索和[证据校验](../apps/server/src/agent/evidence.ts)都不依赖 Pi。每次问答独立记录命中，按分块 ID 回填引用。只有最终引用中至少一条达到拒答阈值，才允许作答。未引用的高分命中不能替代证据。
+- **问答**：[智能体](../apps/server/src/agent/service.ts)驱动 Pi 工具循环，[工具](../apps/server/src/agent/tools.ts)继承请求范围。检索和[证据校验](../apps/server/src/agent/evidence.ts)都不依赖 Pi。每次问答独立记录命中，按分块 ID 回填引用。只有最终引用中至少一条达到拒答阈值，才允许作答。未引用的高分命中不能替代证据。检索工具或 rg 引用校验遇到精排超时时，问答返回 `rerank_timeout`，不计为证据不足的拒答。
 - **多轮引用**：同一分块在任一轮语义检索中达标即可，允许同时保留低分辅助引用。rg 的字面匹配分数不能衡量相关性，所有 rg 命中都要按原问题重新精排。未达标的 rg 引用一律剔除，即使其他工具也命中过该分块。相关性达标不代表原文支持每个断言。
 
 ### 代码组织：按变化原因拆分

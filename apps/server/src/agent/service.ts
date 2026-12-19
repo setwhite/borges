@@ -70,7 +70,8 @@ export function createAgentService(
                 error instanceof RetrievalError &&
                 (error.code === "index_profile_unknown" ||
                   error.code === "index_profile_mismatch" ||
-                  error.code === "rerank_budget_exhausted")
+                  error.code === "rerank_budget_exhausted" ||
+                  error.code === "rerank_timeout")
               ) {
                 fatalSearchError = error;
                 agent.abort();
