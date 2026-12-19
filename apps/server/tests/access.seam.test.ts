@@ -556,6 +556,18 @@ describe("authenticated runtime", () => {
     );
   });
 
+  it("inherits the process ACL when listing sources without CLI filters", async () => {
+    const output: string[] = [];
+    const cli = createCli(a.deps, { stdout: (msg) => output.push(msg) });
+    expect(await cli.run(["sources", "list"])).toBe(0);
+    const ids = JSON.parse(output.join("")).data.map(
+      (s: { sourceId: string }) => s.sourceId,
+    );
+    expect(ids).toContain(privateId);
+    expect(ids).toContain(publicId);
+    expect(ids).not.toContain(otherId);
+  });
+
   it("enforces the process identity for CLI and read-only MCP", async () => {
     const errors: string[] = [];
     const cli = createCli(local().deps, { stderr: (msg) => errors.push(msg) });

@@ -125,7 +125,7 @@ function buildProgram(
     .addOption(formatOption())
     .action(async (options: ScopeOptions) => {
       context.format = options.format;
-      const filter = sourceFilter(options.tenantId, options.aclTag);
+      const filter = sourceFilter(options);
       context.retryArgv = retry.sourcesList(filter, options.format);
       const sources = await deps.ingestion.listSources(filter);
       emit(write, options.format, sources, () => renderSources(sources));

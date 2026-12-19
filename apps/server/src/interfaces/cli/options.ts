@@ -72,19 +72,12 @@ export function formatOption(): Option {
     .default("json");
 }
 
-export function sourceFilter(
-  tenantId: string | undefined,
-  aclTag: readonly string[] | undefined,
-): SourceFilter {
+export function sourceFilter({ tenantId, aclTag }: ScopeOptions): SourceFilter {
   return {
     ...(tenantId === undefined ? {} : { tenantId }),
-    ...(aclTag === undefined ? {} : { aclTags: [...aclTag] }),
+    // Commander defaults repeatable flags to []; omission must inherit the caller's scope.
+    ...(aclTag?.length ? { aclTags: [...aclTag] } : {}),
   };
-}
-
-// An omitted ACL inherits the service default. Only sources list passes an explicit empty filter.
-function requestScope({ tenantId, aclTag }: ScopeOptions): SourceFilter {
-  return sourceFilter(tenantId, aclTag?.length ? aclTag : undefined);
 }
 
 export function sourcesCreateInput(
@@ -93,7 +86,7 @@ export function sourcesCreateInput(
   return {
     name: requireOption(options.name, "--name"),
     ...(options.extractHyperedge === true ? { extractHyperedge: true } : {}),
-    ...requestScope(options),
+    ...sourceFilter(options),
   };
 }
 
@@ -103,7 +96,7 @@ export function documentsListInput(
   return {
     sourceId: requireOption(options.sourceId, "--source-id"),
     ...(options.includeInactive === true ? { includeInactive: true } : {}),
-    ...requestScope(options),
+    ...sourceFilter(options),
   };
 }
 
@@ -114,7 +107,7 @@ export function submitDocumentInput(
     sourceId: requireOption(options.sourceId, "--source-id"),
     filePath: requireOption(options.file, "--file"),
     ...(options.title === undefined ? {} : { title: options.title }),
-    ...requestScope(options),
+    ...sourceFilter(options),
   };
 }
 
@@ -130,7 +123,7 @@ export function queryInput(options: QueryOptions) {
   return {
     query: requireOption(options.query, "--query"),
     sourceIds: requireSourceIds(options.sourceId),
-    ...requestScope(options),
+    ...sourceFilter(options),
   };
 }
 
