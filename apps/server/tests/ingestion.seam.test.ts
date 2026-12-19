@@ -523,6 +523,23 @@ describe("durable ingestion", () => {
     expect(await bm25ActiveChunkCount(sourceId, "second")).toBe(1);
   });
 
+  it("reuses an identical version published after enqueue without embedding twice", async () => {
+    const { service, sourceId, filePath, embedding, target } = await fixture();
+    const queued = await service.enqueueDocument({ sourceId, filePath });
+    const current = await service.submitDocument({ sourceId, filePath });
+    requireDocumentId(current.documentId);
+    const calls = embedding.calls;
+
+    expect(await service.runNextJob()).toMatchObject({
+      jobId: queued.jobId,
+      status: "READY",
+      documentId: current.documentId,
+    });
+    expect(embedding.calls).toBe(calls);
+    expect(await countDocuments(sourceId)).toBe(1);
+    expect(await readFile(target, "utf8")).toBe("original policy");
+  });
+
   it("never replaces a newer version with a delayed job", async () => {
     const { service, sourceId, filePath, target } = await fixture();
     await service.enqueueDocument({ sourceId, filePath });

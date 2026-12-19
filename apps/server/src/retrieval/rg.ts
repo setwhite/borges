@@ -3,6 +3,10 @@ import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { sql } from "drizzle-orm";
 import type { DbClient } from "../storage/db.js";
+import {
+  relativeMirrorPath,
+  sourceMirrorDirectory,
+} from "../storage/mirror-paths.js";
 import { RetrievalError, toRetrievalError } from "./errors.js";
 import type { ChunkRow, SearchHit } from "./hit.js";
 import { type SearchScope, scopePredicate } from "./prefilter.js";
@@ -127,8 +131,9 @@ async function resolveSearchDirectories(
   const directories: SearchDirectory[] = [];
   for (const sourceId of sourceIds) {
     assertSinglePathSegment(sourceId);
-    assertInsideRoot(root, path.resolve(root, sourceId), sourceId);
-    const resolved = await realpathOrNull(path.resolve(root, sourceId));
+    const directory = sourceMirrorDirectory(root, sourceId);
+    assertInsideRoot(root, directory, sourceId);
+    const resolved = await realpathOrNull(directory);
     if (!resolved) {
       continue;
     }
@@ -161,12 +166,7 @@ function assertInsideRoot(
   target: string,
   sourceId: string,
 ): void {
-  const relative = path.relative(root, target);
-  if (
-    relative.length === 0 ||
-    relative.startsWith("..") ||
-    path.isAbsolute(relative)
-  ) {
+  if (relativeMirrorPath(root, target) === null) {
     throw new RetrievalError(
       "rg_sandbox_escape",
       "rg",

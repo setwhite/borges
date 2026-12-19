@@ -5,8 +5,8 @@ import {
   type EmbeddingProvider,
   createDefaultEmbeddingProvider,
 } from "../indexing/index.js";
-import { defaultMirrorRoot } from "../ingestion/index.js";
 import type { DbClient } from "../storage/db.js";
+import { resolveMirrorRoot } from "../storage/mirror-paths.js";
 import {
   RetrievalError,
   type RetrievalMode,
@@ -130,7 +130,7 @@ export function createDefaultRetrievalService(
       dependencies.reranker === undefined
         ? createDefaultReranker(env)
         : dependencies.reranker,
-    mirrorRoot: defaultMirrorRoot(env),
+    mirrorRoot: resolveMirrorRoot(env),
     rgTimeoutMs: timeoutFromEnv(env.RG_TIMEOUT_MS, DEFAULT_RG_TIMEOUT_MS),
   });
 }

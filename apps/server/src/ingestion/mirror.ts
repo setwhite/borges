@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  relativeMirrorPath,
+  sourceMirrorDirectory,
+} from "../storage/mirror-paths.js";
 import { IngestionFailure } from "./failures.js";
 
 interface MirrorLocation {
@@ -15,23 +19,14 @@ interface MirrorWriteInput extends MirrorLocation {
 
 const MAX_PATH_SEGMENT_BYTES = 255;
 
-export function defaultMirrorRoot(
-  env: NodeJS.ProcessEnv = process.env,
-): string {
-  return path.resolve(
-    env.MIRROR_ROOT ?? path.join(process.cwd(), ".data", "mirror"),
-  );
-}
-
 function resolveMirrorPath(input: MirrorLocation): string {
-  const sourceDirectory = path.resolve(input.mirrorRoot, input.sourceId);
+  const sourceDirectory = sourceMirrorDirectory(
+    input.mirrorRoot,
+    input.sourceId,
+  );
   const target = path.resolve(sourceDirectory, input.relativePath);
-  const relative = path.relative(sourceDirectory, target);
-  if (
-    relative.length === 0 ||
-    relative.startsWith("..") ||
-    path.isAbsolute(relative)
-  ) {
+  const relative = relativeMirrorPath(sourceDirectory, target);
+  if (relative === null) {
     throw new IngestionFailure(
       "mirror_path_escape",
       `mirror path escapes source directory: ${input.relativePath}`,
@@ -86,7 +81,7 @@ export async function deleteMirrorFile(input: MirrorLocation): Promise<void> {
   }
   await removeEmptyParents(
     path.dirname(target),
-    path.resolve(input.mirrorRoot, input.sourceId),
+    sourceMirrorDirectory(input.mirrorRoot, input.sourceId),
   );
 }
 
@@ -96,12 +91,7 @@ async function removeEmptyParents(
 ): Promise<void> {
   let current = directory;
   while (current !== root) {
-    const relative = path.relative(root, current);
-    if (
-      relative.length === 0 ||
-      relative.startsWith("..") ||
-      path.isAbsolute(relative)
-    ) {
+    if (relativeMirrorPath(root, current) === null) {
       return;
     }
     try {

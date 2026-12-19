@@ -6,7 +6,7 @@
 
 - [分块](../../apps/server/src/indexing/chunker.ts)把上下文头和原文拼成 searchText。[索引模块](../../apps/server/src/indexing/index.ts)分别向量化 searchText 和事件摘要。[混合检索](../../apps/server/src/retrieval/hybrid.ts)查分块，[超边检索](../../apps/server/src/retrieval/hyperedge.ts)查事件。两处向量都要兼容。
 - [数据库](../../apps/server/drizzle/0000_init.sql)只约束维数。同一信源内，有效文档的内容哈希和标题各有唯一索引。给文档判重条件加模型名既不能解决唯一约束，也不能防止同一信源混入不同向量。
-- [入库](../../apps/server/src/ingestion/index.ts)在准备索引前和信源加锁后各查一次哈希。[评测](../../apps/server/src/eval/runner.ts)还可绕过提交直接复用清单。只改其中一处不够。
+- [入库](../../apps/server/src/ingestion/versions.ts)在准备索引前和信源加锁后各查一次哈希。[评测](../../apps/server/src/eval/runner.ts)还可绕过提交直接复用清单。只改其中一处不够。
 
 迁移前的本地只读核对：历史报告记载 text-embedding-v4，当前配置为 qwen3-embedding-8b。167 份语料均通过 SHA-256 校验。中文信源 86/86 篇匹配；英文 80/81 篇匹配，缺一篇干扰文档，另有 20 篇内容一致但文档 ID 与清单不同。两个信源的 208 条有效分块向量都是 1536 维。**无法据此确认存量向量的模型，也不能断定已经混用。**
 

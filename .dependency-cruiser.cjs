@@ -11,8 +11,7 @@ module.exports = {
     },
     {
       name: "no-deep-import-across-slices",
-      comment:
-        "Cross-slice imports must go through each vertical slice public index.ts seam.",
+      comment: "Import another module only through its public index.ts.",
       severity: "error",
       from: {
         path: "^apps/server/src/(ingestion|indexing|retrieval|agent|eval|interfaces)/",
@@ -26,9 +25,20 @@ module.exports = {
       },
     },
     {
+      name: "ingestion-and-retrieval-independent",
+      comment:
+        "Share mirror paths through storage, not the read or write service.",
+      severity: "error",
+      from: { path: "^apps/server/src/(ingestion|retrieval)/" },
+      to: {
+        path: "^apps/server/src/(ingestion|retrieval)/",
+        pathNot: "^apps/server/src/$1/",
+      },
+    },
+    {
       name: "interfaces-no-direct-storage-or-indexing",
       comment:
-        "Interfaces shell must call domain slice seams, never storage or indexing directly.",
+        "Protocol adapters must call services, never storage or indexing directly.",
       severity: "error",
       from: {
         path: "^apps/server/src/interfaces/",
