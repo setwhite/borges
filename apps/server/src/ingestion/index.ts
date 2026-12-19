@@ -17,8 +17,10 @@ import type { DbClient } from "../storage/db.js";
 import { resolveMirrorRoot } from "../storage/mirror-paths.js";
 import { ingestionJobs } from "../storage/schema.js";
 import {
+  type ChunkView,
   type CreateSourceInput,
   type DocumentView,
+  type GetChunkInput,
   type ListDocumentsInput,
   type Source,
   type SourceFilter,
@@ -71,8 +73,10 @@ import {
 
 export type { IngestionJobStatus, IngestionJobView } from "./jobs.js";
 export type {
+  ChunkView,
   CreateSourceInput,
   DocumentView,
+  GetChunkInput,
   ListDocumentsInput,
   SourceFilter,
   SourceView,
@@ -96,6 +100,7 @@ export interface IngestionService {
   listSources(filter?: SourceFilter): Promise<SourceView[]>;
   createSource(input: CreateSourceInput): Promise<SourceView>;
   listDocuments(input: ListDocumentsInput): Promise<DocumentView[]>;
+  getChunk(input: GetChunkInput): Promise<ChunkView>;
 }
 
 export interface IngestionDependencies {

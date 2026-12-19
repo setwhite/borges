@@ -10,15 +10,16 @@ export interface SessionServices<
   agent: AgentService;
 }
 
-export type McpServices = SessionServices<"listSources" | "listDocuments">;
+type CatalogReads = "listSources" | "listDocuments" | "getChunk";
+
+export type McpServices = SessionServices<CatalogReads>;
 
 export type HttpServices = SessionServices<
-  "listSources" | "listDocuments" | "createSource" | "deleteDocument" | "getJob"
+  CatalogReads | "createSource" | "deleteDocument" | "getJob"
 >;
 
 export type CliServices = SessionServices<
-  | "listSources"
-  | "listDocuments"
+  | CatalogReads
   | "createSource"
   | "deleteDocument"
   | "getJob"

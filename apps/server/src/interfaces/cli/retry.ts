@@ -1,6 +1,7 @@
 import type { AskRequest } from "../../agent/index.js";
 import type {
   CreateSourceInput,
+  GetChunkInput,
   ListDocumentsInput,
   SourceFilter,
 } from "../../ingestion/index.js";
@@ -52,6 +53,23 @@ export function documentsList(
       "--source-id",
       input.sourceId,
       ...(input.includeInactive === true ? ["--include-inactive"] : []),
+      ...scopeArgv(input),
+    ],
+    format,
+  );
+}
+
+export function chunksGet(
+  input: GetChunkInput,
+  format: OutputFormat,
+): string[] {
+  return withFormat(
+    [
+      PROGRAM,
+      "chunks",
+      "get",
+      "--chunk-id",
+      input.chunkId,
       ...scopeArgv(input),
     ],
     format,

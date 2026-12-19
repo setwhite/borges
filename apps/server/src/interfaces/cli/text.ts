@@ -1,6 +1,7 @@
 import type { AskResponse } from "../../agent/index.js";
 import type { Anchor } from "../../contracts/evidence-ir.js";
 import type {
+  ChunkView,
   DocumentView,
   IngestionJobView,
   SourceView,
@@ -42,6 +43,15 @@ export function renderJob(job: IngestionJobView): string {
     lines.push(`error ${job.errorCode}: ${job.errorMessage ?? ""}`.trim());
   }
   return lines.join("\n");
+}
+
+export function renderChunk(chunk: ChunkView): string {
+  return [
+    `${chunk.title}  v${chunk.version}  [${formatAnchor(chunk.anchor)}]`,
+    `chunk=${chunk.chunkId}  document=${chunk.documentId}  source=${chunk.sourceId}`,
+    "",
+    chunk.content,
+  ].join("\n");
 }
 
 export function renderHits(hits: readonly SearchHit[]): string {

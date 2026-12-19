@@ -57,7 +57,7 @@ export BORGES_API_KEYS="$(node -p 'JSON.stringify([{sha256:require("node:crypto"
 
 - HTTP：请求头使用 `Authorization: Bearer <key>`。只有 `GET /health` 允许匿名访问。远程访问需要 TLS。已移除接受本机文件路径的 `POST /documents`。
 - CLI 和 MCP：本机进程从 BORGES_API_KEY 读取当前凭证，也需要摘要列表。它们直连数据库，只能在可信机器运行。MCP 工具参数不能切换身份。
-- reader 可列出可见信源和文档、检索及问答。editor 还可在本机入库、查询可见任务。admin 还可创建信源、删除可见文档。角色不绕过租户和 ACL。评测和端到端冒烟脚本需要 default 租户的 admin。
+- reader 可列出可见信源和文档、检索、问答及查看引用原文。editor 还可在本机入库、查询可见任务。admin 还可创建信源、删除可见文档。角色不绕过租户和 ACL。评测和端到端冒烟脚本需要 default 租户的 admin。
 
 读请求省略租户和标签时使用密钥绑定的范围。显式指定时只能缩小范围。空 ACL 表示租户内可见；非空 ACL 至少匹配一个标签。信源和文档要分别满足条件。新文档默认继承信源 ACL；更新受限文档时须保留原 ACL。详见[权限规则与验证](docs/specs/phase2-roadmap.md)。
 
@@ -84,6 +84,16 @@ borges ask --source-id "$id" --query 'Borges 把文档写入什么数据库？'
 ```
 
 文本和代码由主服务直读。PDF 和音频需配置相应的 MinerU 或 DeepSeek 凭据，另开终端运行 `just parser-serve`，入库时传绝对路径。
+
+### 查看引用原文
+
+从问答的 `citations` 或检索命中中取出 `chunkId`。以下三种方式都直接读取分块，不重新检索，不调用模型。
+
+- CLI：`borges chunks get --chunk-id "$chunkId" --format text`。去掉 `--format text` 返回 JSON。
+- HTTP：`GET /chunks/{chunkId}`，使用 Bearer 凭证。
+- MCP：调用 `get_chunk`，参数为 `{"chunkId":"<分块 UUID>"}`。
+
+结果包含原文、锚点、文档标题与版本，以及信源、文档和分块 ID。每次读取都按当前身份校验权限。文档被替换或删除后，旧引用与无权读取、不存在的分块一样返回 `resource_not_found`，不会跳转到新版。
 
 ### 控制精排用量
 

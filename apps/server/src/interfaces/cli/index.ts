@@ -11,6 +11,7 @@ import {
   usageFailure,
 } from "./failures.js";
 import {
+  type ChunksGetOptions,
   type DeleteOptions,
   type DocumentsListOptions,
   type IngestOptions,
@@ -38,6 +39,7 @@ import {
 import * as retry from "./retry.js";
 import {
   renderAsk,
+  renderChunk,
   renderDeletion,
   renderDocuments,
   renderError,
@@ -165,6 +167,26 @@ function buildProgram(
       context.retryArgv = retry.documentsList(input, options.format);
       const listed = await deps.ingestion.listDocuments(input);
       emit(write, options.format, listed, () => renderDocuments(listed));
+    });
+
+  program
+    .command("chunks")
+    .description("Inspect cited chunks")
+    .command("get")
+    .description("Read the original text and anchor of an active chunk")
+    .option("--chunk-id <chunkId>", "chunk id from ask or search")
+    .option("--tenant-id <tenantId>", "tenant scope")
+    .option("--acl-tag <aclTag>", "ACL tag filter", collect, [])
+    .addOption(formatOption())
+    .action(async (options: ChunksGetOptions) => {
+      context.format = options.format;
+      const input = {
+        chunkId: requireOption(options.chunkId, "--chunk-id"),
+        ...sourceFilter(options),
+      };
+      context.retryArgv = retry.chunksGet(input, options.format);
+      const chunk = await deps.ingestion.getChunk(input);
+      emit(write, options.format, chunk, () => renderChunk(chunk));
     });
 
   program

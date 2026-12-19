@@ -77,6 +77,27 @@ export function createMcpServer(deps: McpServices): McpServer {
   );
 
   server.registerTool(
+    "get_chunk",
+    {
+      title: "Read citation",
+      description:
+        "Read the original text, anchor and document version for a visible, active chunk ID from ask or search.",
+      inputSchema: {
+        chunkId: z.string().min(1),
+        tenantId: z.string().min(1).optional(),
+        aclTags: z.array(z.string().min(1)).optional(),
+      },
+    },
+    async (input: ListSourcesInput & { chunkId: string }) =>
+      await toolResult(() =>
+        deps.ingestion.getChunk({
+          chunkId: input.chunkId,
+          ...sourceFilter(input),
+        }),
+      ),
+  );
+
+  server.registerTool(
     "search",
     {
       title: "Search",

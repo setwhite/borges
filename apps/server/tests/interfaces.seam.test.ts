@@ -13,8 +13,10 @@ import {
 import type { AskResponse } from "../src/agent/index.js";
 import { AccessError } from "../src/contracts/access.js";
 import {
+  type ChunkView,
   type CreateSourceInput,
   type DocumentView,
+  type GetChunkInput,
   IngestionError,
   type IngestionJobView,
   type ListDocumentsInput,
@@ -70,6 +72,16 @@ const hitFixture: SearchHit = {
   anchor: { kind: "page", pageNumber: 3, sectionPath: ["Overview"] },
 };
 
+const chunkFixture: ChunkView = {
+  chunkId: CHUNK_ID,
+  sourceId: SOURCE_ID,
+  documentId: DOCUMENT_ID,
+  title: documentFixture.title,
+  version: documentFixture.version,
+  content: hitFixture.content,
+  anchor: hitFixture.anchor,
+};
+
 const askFixture: AskResponse = {
   answer: "Quarterly revenue reached 42 million.",
   citations: [
@@ -103,6 +115,7 @@ interface RecordedCalls {
   enqueues: SubmitDocumentInput[];
   sourceCreates: CreateSourceInput[];
   documentLists: ListDocumentsInput[];
+  chunkReads: GetChunkInput[];
   searches: SearchRequest[];
   runNextJobs: number;
 }
@@ -113,6 +126,7 @@ const calls: RecordedCalls = {
   enqueues: [],
   sourceCreates: [],
   documentLists: [],
+  chunkReads: [],
   searches: [],
   runNextJobs: 0,
 };
@@ -149,6 +163,10 @@ const deps: CliServices = {
         throw ingestionError;
       }
       return sourceFixture;
+    },
+    getChunk: async (input) => {
+      calls.chunkReads.push(input);
+      return chunkFixture;
     },
     listDocuments: async (input) => {
       calls.documentLists.push(input);
@@ -214,6 +232,7 @@ function resetCalls(): void {
   calls.documents.length = 0;
   calls.sourceCreates.length = 0;
   calls.documentLists.length = 0;
+  calls.chunkReads.length = 0;
   calls.searches.length = 0;
   calls.enqueues.length = 0;
   calls.runNextJobs = 0;
@@ -281,6 +300,7 @@ describe("HTTP API", () => {
     };
     expect(document.openapi).toBeTruthy();
     expect(document.paths).toHaveProperty("/sources");
+    expect(document.paths).toHaveProperty("/chunks/{chunkId}");
     expect(document.paths).toHaveProperty("/search");
     expect(document.paths).toHaveProperty("/ask");
     expect(document.paths?.["/documents"]?.post).toBeUndefined();
@@ -445,6 +465,19 @@ describe("HTTP API", () => {
     expect(response.statusCode).toBe(404);
     expect(errorOf(response).code).toBe("not_found");
     expect(calls.documents).toEqual([]);
+  });
+
+  it("reads a citation directly with the requested scope", async () => {
+    const response = await authorized({
+      method: "GET",
+      url: `/chunks/${CHUNK_ID}?tenantId=acme&aclTags=finance`,
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(chunkFixture);
+    expect(calls.chunkReads).toEqual([
+      { chunkId: CHUNK_ID, tenantId: "acme", aclTags: ["finance"] },
+    ]);
+    expect(calls.searches).toEqual([]);
   });
 
   it("lists documents through the ingestion service", async () => {
@@ -711,6 +744,17 @@ describe("MCP tools", () => {
         message: "sourceId must be a UUID: not-a-uuid",
       },
     });
+  });
+
+  it("reads the cited chunk through get_chunk without dropping an empty ACL filter", async () => {
+    const input = { chunkId: CHUNK_ID, aclTags: [] };
+    const result = await client.callTool({
+      name: "get_chunk",
+      arguments: input,
+    });
+    expect(toolPayload(result)).toEqual(chunkFixture);
+    expect(calls.chunkReads).toEqual([input]);
+    expect(calls.searches).toEqual([]);
   });
 
   it("returns visible documents from the list_documents tool", async () => {

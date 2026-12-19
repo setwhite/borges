@@ -10,7 +10,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import {
   afterAll,
@@ -29,7 +29,7 @@ import {
 } from "../src/contracts/access.js";
 import { createCli, createMcpServer } from "../src/interfaces/index.js";
 import { type AppRuntime, createAppRuntime } from "../src/runtime.js";
-import { sources } from "../src/storage/schema.js";
+import { chunks, documents, sources } from "../src/storage/schema.js";
 
 const tenant = randomUUID();
 const otherTenant = randomUUID();
@@ -488,6 +488,143 @@ describe("authenticated runtime", () => {
     });
     expect(sent.join(" ")).toContain("publicpolicy");
     expect(sent.join(" ")).not.toMatch(/legalonly|foreigndoc/);
+
+    const [citation] = response.json().citations;
+    sent.length = 0;
+    const evidence = await app.inject({
+      url: `/chunks/${citation.chunkId}`,
+      headers: headers(reader.key),
+    });
+    expect(evidence.statusCode).toBe(200);
+    expect(evidence.headers["cache-control"]).toContain("no-store");
+    expect(evidence.json()).toEqual({
+      ...citation,
+      documentId: hit?.documentId,
+      title: "policy.txt",
+      version: 1,
+      content: "retention publicpolicy",
+    });
+    expect(sent).toEqual([]);
+  });
+
+  async function chunkFor(documentId: string | null) {
+    if (!documentId) throw new Error("missing document");
+    const [row] = await a.database.db
+      .select({ id: chunks.id })
+      .from(chunks)
+      .where(eq(chunks.documentId, documentId));
+    if (!row) throw new Error("missing chunk");
+    return row.id;
+  }
+
+  it("hides unknown, foreign and restricted chunks even when the caller knows the ID", async () => {
+    const secret = await chunkFor(secretId);
+    const read = (id: string, key = reader.key) =>
+      app.inject({ url: `/chunks/${id}`, headers: headers(key) });
+    expect((await app.inject({ url: `/chunks/${secret}` })).statusCode).toBe(
+      401,
+    );
+    expect((await read("invalid")).statusCode).toBe(400);
+    expect((await read(secret, admin.key)).json().content).toBe(
+      "retention legalonly",
+    );
+    for (const result of [
+      await read(randomUUID()),
+      await read(secret),
+      await read(secret, restrictedAdmin.key),
+      await read(await chunkFor(otherDoc), admin.key),
+    ]) {
+      expect(result.statusCode).toBe(404);
+      expect(result.json()).toEqual({
+        error: { code: "resource_not_found", message: "Resource not found." },
+      });
+    }
+    expect((await read(`${secret}?aclTags=legal`)).statusCode).toBe(403);
+    expect(
+      (await read(`${secret}?includeInactive=true`, admin.key)).statusCode,
+    ).toBe(400);
+    await expect(
+      a.deps.ingestion.getChunk({ chunkId: secret, aclTags: [] }),
+    ).rejects.toMatchObject({ code: "resource_not_found" });
+    expect(sent).toEqual([]);
+  });
+
+  it("rechecks the source, document and chunk independently at read time", async () => {
+    const sourceId = await source(a);
+    const job = await submit(
+      a,
+      sourceId,
+      "scoped.txt",
+      "private after publication",
+    );
+    const chunkId = await chunkFor(job.documentId);
+    const db = a.database.db;
+    const get = () => writer.deps.ingestion.getChunk({ chunkId });
+    const hidden = { code: "resource_not_found" };
+    await expect(get()).resolves.toMatchObject({ sourceId });
+    await db
+      .update(sources)
+      .set({ acl: ["legal"] })
+      .where(eq(sources.id, sourceId));
+    await expect(get()).rejects.toMatchObject(hidden);
+    await db.update(sources).set({ acl: [] }).where(eq(sources.id, sourceId));
+    await db
+      .update(documents)
+      .set({ acl: ["legal"] })
+      .where(eq(documents.sourceId, sourceId));
+    await expect(get()).rejects.toMatchObject(hidden);
+    await db
+      .update(documents)
+      .set({ acl: [] })
+      .where(eq(documents.sourceId, sourceId));
+    await db
+      .update(chunks)
+      .set({ acl: ["legal"] })
+      .where(eq(chunks.id, chunkId));
+    await expect(get()).rejects.toMatchObject(hidden);
+    await expect(a.deps.ingestion.getChunk({ chunkId })).resolves.toMatchObject(
+      { sourceId },
+    );
+
+    await db
+      .update(chunks)
+      .set({ acl: [], isActive: false })
+      .where(eq(chunks.id, chunkId));
+    await expect(get()).rejects.toMatchObject(hidden);
+    await db
+      .update(chunks)
+      .set({ isActive: true })
+      .where(eq(chunks.id, chunkId));
+    await db
+      .update(documents)
+      .set({ isActive: false })
+      .where(eq(documents.sourceId, sourceId));
+    await expect(get()).rejects.toMatchObject(hidden);
+  });
+
+  it("never redirects a stale citation to the new version or revives it on deletion", async () => {
+    const sourceId = await source(a);
+    const first = await submit(a, sourceId, "policy.txt", "first policy");
+    const chunkId = await chunkFor(first.documentId);
+    const get = () => writer.deps.ingestion.getChunk({ chunkId });
+    await expect(get()).resolves.toMatchObject({
+      version: 1,
+      content: "first policy",
+    });
+    const second = await submit(a, sourceId, "policy.txt", "second policy");
+    const nextId = await chunkFor(second.documentId);
+    await expect(get()).rejects.toMatchObject({ code: "resource_not_found" });
+    const next = await writer.deps.ingestion.getChunk({ chunkId: nextId });
+    expect(next).toMatchObject({
+      documentId: second.documentId,
+      version: 2,
+      content: "second policy",
+    });
+    await a.deps.ingestion.deleteDocument(next.documentId);
+    await expect(
+      writer.deps.ingestion.getChunk({ chunkId: nextId }),
+    ).rejects.toMatchObject({ code: "resource_not_found" });
+    await expect(get()).rejects.toMatchObject({ code: "resource_not_found" });
   });
 
   it("protects jobs and deletion even when the caller knows IDs", async () => {
@@ -592,6 +729,21 @@ describe("authenticated runtime", () => {
       });
       expect(JSON.stringify(allowed)).toContain(publicId);
       expect(JSON.stringify(allowed)).not.toContain(otherId);
+      const chunkId = await chunkFor(secretId);
+      const chunk = await client.callTool({
+        name: "get_chunk",
+        arguments: { chunkId },
+      });
+      expect(chunk.isError).toBe(true);
+      expect(JSON.stringify(chunk)).toContain("resource_not_found");
+      expect(JSON.stringify(chunk)).not.toContain("legalonly");
+      const limited = createCli(writer.deps, {
+        stderr: (msg) => errors.push(msg),
+      });
+      expect(await limited.run(["chunks", "get", "--chunk-id", chunkId])).toBe(
+        4,
+      );
+      expect(errors.join("")).toContain("resource_not_found");
     } finally {
       await client.close();
       await server.close();

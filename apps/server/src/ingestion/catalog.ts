@@ -1,9 +1,11 @@
 import { and, eq, sql } from "drizzle-orm";
 import {
+  AccessError,
   type Principal,
   authorizedScope,
   requireRole,
 } from "../contracts/access.js";
+import type { Anchor } from "../contracts/evidence-ir.js";
 import {
   type IndexProfile,
   IndexProfileError,
@@ -11,7 +13,7 @@ import {
 } from "../contracts/index-profile.js";
 import { aclVisible, visibleSource } from "../storage/access.js";
 import type { DbClient, DbTransaction } from "../storage/db.js";
-import { documents, sources } from "../storage/schema.js";
+import { chunks, documents, sources } from "../storage/schema.js";
 import { IngestionError, requireUuid } from "./errors.js";
 
 export interface SourceFilter {
@@ -31,6 +33,20 @@ export interface ListDocumentsInput {
   tenantId?: string;
   aclTags?: string[];
   includeInactive?: boolean;
+}
+
+export interface GetChunkInput extends SourceFilter {
+  chunkId: string;
+}
+
+export interface ChunkView {
+  chunkId: string;
+  documentId: string;
+  sourceId: string;
+  title: string;
+  version: number;
+  content: string;
+  anchor: Anchor;
 }
 
 export interface DocumentView {
@@ -150,7 +166,40 @@ export function createCatalog(db: DbClient, actor: Principal) {
     }));
   }
 
-  return { listSources, createSource, listDocuments };
+  async function getChunk(input: GetChunkInput): Promise<ChunkView> {
+    requireUuid(input.chunkId, "chunkId");
+    const scope = authorizedScope(actor, input);
+    const [chunk] = await db
+      .select({
+        chunkId: chunks.id,
+        documentId: documents.id,
+        sourceId: sources.id,
+        title: documents.title,
+        version: documents.version,
+        content: chunks.content,
+        anchor: chunks.anchor,
+      })
+      .from(chunks)
+      .innerJoin(documents, eq(chunks.documentId, documents.id))
+      .innerJoin(sources, eq(documents.sourceId, sources.id))
+      .where(
+        and(
+          eq(chunks.id, input.chunkId),
+          eq(chunks.sourceId, sources.id),
+          eq(chunks.isActive, true),
+          eq(documents.isActive, true),
+          eq(chunks.tenantId, scope.tenantId),
+          eq(documents.tenantId, scope.tenantId),
+          aclVisible(chunks.acl, scope.aclTags),
+          aclVisible(documents.acl, scope.aclTags),
+          visibleSource(scope),
+        ),
+      );
+    if (!chunk) throw new AccessError("resource_not_found");
+    return chunk;
+  }
+
+  return { listSources, createSource, listDocuments, getChunk };
 }
 
 function toSourceView(

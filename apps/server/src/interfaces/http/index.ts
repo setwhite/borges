@@ -262,6 +262,18 @@ export async function createHttpApp(
       ),
   );
 
+  app.get<{ Params: { chunkId: string }; Querystring: SourceQuery }>(
+    "/chunks/:chunkId",
+    { schema: { querystring: sourceQuerySchema } },
+    async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      return requestServices(request).ingestion.getChunk({
+        chunkId: request.params.chunkId,
+        ...sourceFilter(request.query.tenantId, request.query.aclTags),
+      });
+    },
+  );
+
   app.get<{ Params: JobParams }>("/jobs/:jobId", async (request, reply) => {
     const job = await requestServices(request).ingestion.getJob(
       request.params.jobId,

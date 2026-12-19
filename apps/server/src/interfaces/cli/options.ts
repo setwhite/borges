@@ -37,6 +37,10 @@ export interface DocumentsListOptions extends ScopeOptions {
   includeInactive?: boolean;
 }
 
+export interface ChunksGetOptions extends ScopeOptions {
+  chunkId?: string;
+}
+
 export interface IngestOptions extends ScopeOptions {
   sourceId?: string;
   file?: string;

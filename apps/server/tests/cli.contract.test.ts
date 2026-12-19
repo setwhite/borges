@@ -6,8 +6,10 @@ import {
 } from "../src/agent/index.js";
 import { IngestionError } from "../src/ingestion/index.js";
 import type {
+  ChunkView,
   CreateSourceInput,
   DocumentView,
+  GetChunkInput,
   IngestionJobView,
   ListDocumentsInput,
   SourceView,
@@ -60,6 +62,16 @@ const hitFixture: SearchHit = {
   content: "Quarterly revenue reached 42 million.",
   score: 0.93,
   anchor: { kind: "page", pageNumber: 3, sectionPath: ["Overview"] },
+};
+
+const chunkFixture: ChunkView = {
+  chunkId: CHUNK_ID,
+  sourceId: SOURCE_ID,
+  documentId: DOCUMENT_ID,
+  title: documentFixture.title,
+  version: documentFixture.version,
+  content: hitFixture.content,
+  anchor: hitFixture.anchor,
 };
 
 const askFixture: AskResponse = {
@@ -116,6 +128,7 @@ interface Calls {
   asks: AskRequest[];
   sourceCreates: CreateSourceInput[];
   documentLists: ListDocumentsInput[];
+  chunkReads: GetChunkInput[];
   submissions: SubmitDocumentInput[];
   enqueues: SubmitDocumentInput[];
   jobLookups: string[];
@@ -128,6 +141,7 @@ const calls: Calls = {
   asks: [],
   sourceCreates: [],
   documentLists: [],
+  chunkReads: [],
   submissions: [],
   enqueues: [],
   jobLookups: [],
@@ -163,6 +177,10 @@ const deps: CliServices = {
       calls.sourceCreates.push(input);
       throwInjected("createSource");
       return sourceFixture;
+    },
+    getChunk: async (input) => {
+      calls.chunkReads.push(input);
+      return chunkFixture;
     },
     listDocuments: async (input) => {
       calls.documentLists.push(input);
@@ -201,6 +219,7 @@ beforeEach(() => {
   calls.asks.length = 0;
   calls.sourceCreates.length = 0;
   calls.documentLists.length = 0;
+  calls.chunkReads.length = 0;
   calls.submissions.length = 0;
   calls.enqueues.length = 0;
   calls.jobLookups.length = 0;
@@ -434,6 +453,45 @@ describe("CLI sources create", () => {
       "--acl-tag",
       "finance",
     ]);
+  });
+});
+
+describe("CLI chunks get", () => {
+  const args = ["chunks", "get", "--chunk-id", CHUNK_ID];
+
+  it("inherits the caller's scope and returns the chunk without searching", async () => {
+    const result = await runCli(args);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: chunkFixture });
+    expect(calls.chunkReads).toEqual([{ chunkId: CHUNK_ID }]);
+    expect(calls.searches).toEqual([]);
+    expect(calls.asks).toEqual([]);
+  });
+
+  it("renders the exact passage, version and location with --format text", async () => {
+    const result = await runCli([
+      ...args,
+      "--tenant-id",
+      "acme",
+      "--acl-tag",
+      "finance",
+      "--format",
+      "text",
+    ]);
+    expect(result.code).toBe(0);
+    expect(calls.chunkReads).toEqual([
+      { chunkId: CHUNK_ID, tenantId: "acme", aclTags: ["finance"] },
+    ]);
+    expect(result.stdout).toBe(
+      `handbook.md  v2  [page 3 (Overview)]\nchunk=${CHUNK_ID}  document=${DOCUMENT_ID}  source=${SOURCE_ID}\n\n${chunkFixture.content}\n`,
+    );
+  });
+
+  it("requires a chunk ID", async () => {
+    const result = await runCli(["chunks", "get"]);
+    expect(result.code).toBe(2);
+    expect(errorBody(result.stderr).message).toContain("--chunk-id");
+    expect(calls.chunkReads).toEqual([]);
   });
 });
 
