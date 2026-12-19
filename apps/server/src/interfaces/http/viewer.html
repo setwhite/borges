@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>引用原文 · Borges</title>
+  <style nonce="{{nonce}}">
+    * { box-sizing: border-box }
+    body {
+      margin: 0; color: #1c3331; background: #f5f5ef;
+      font: 15px/1.65 system-ui, "Microsoft YaHei", sans-serif;
+      --green: #106354; --muted: #596961; --rule: #d6ddd4;
+    }
+    header, main { width: min(1120px, 91%); margin: auto }
+    header, .brand, .actions, .heading { display: flex; align-items: center; gap: 12px }
+    header { justify-content: space-between; border-bottom: 1px solid #bccac1; padding: 21px 0 }
+    .brand { font: bold 27px Georgia, serif; letter-spacing: -.7px }
+    .brand svg { color: var(--green) }
+    small, .hint, label span { font-size: 13px; color: var(--muted) }
+    main { display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: 6%; padding: 56px 0 }
+    h1, h2 { margin: 0; font-family: Georgia, "Songti SC", SimSun, serif; line-height: 1.35 }
+    h1 { font-size: 34px }
+    h2 { font-size: 24px }
+    p { margin: 10px 0 0; color: var(--muted) }
+    label { display: block; font-weight: 600; margin: 24px 0 7px }
+    label span { font-weight: 400; margin-left: 6px }
+    input, button { border-radius: 6px; font: inherit; padding: 10px 13px }
+    input { display: block; width: 100%; background: white; color: inherit; border: 1px solid #a7b7ae }
+    input::placeholder { color: #697871; font-size: 14px }
+    :focus-visible { outline: 3px solid #bb7128; outline-offset: 3px }
+    button { border: 1px solid #a7b7ae; cursor: pointer; color: inherit; background: transparent }
+    button:hover { background: #e7ebe3 }
+    button[type=submit] { flex: 1; color: white; font-weight: 600; background: var(--green); border-color: var(--green) }
+    button[type=submit]:hover { background: #0b5145 }
+    button:disabled { opacity: .65; cursor: progress }
+    .actions { margin-top: 24px }
+    #status { color: #943e22; font-weight: 500 }
+    .paper {
+      position: relative; min-height: 445px; background: #fffefa; border: 1px solid var(--rule);
+      box-shadow: 0 8px 28px #203e3210; border-radius: 5px; padding: clamp(22px, 4vw, 50px);
+      overflow-wrap: anywhere;
+    }
+    .paper::before {
+      content: ""; position: absolute; right: 32px; top: -1px; width: 20px; height: 36px;
+      background: #bf612e; clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 79%, 0 100%);
+    }
+    #empty { text-align: center; padding: 68px 0 }
+    #empty svg { color: var(--green); margin-bottom: 12px }
+    #empty p { font-size: 14px }
+    .heading { padding-right: 20px; flex-wrap: wrap }
+    #version { color: var(--green); background: #e3f1e9; border-radius: 4px; padding: 2px 9px; font-size: 14px }
+    #anchor { font-size: 14px; color: var(--green) }
+    #content {
+      border-top: 1px solid var(--rule); margin: 25px 0 0; padding-top: 24px; color: #222d28;
+      white-space: pre-wrap; font: 17px/1.95 Georgia, "Songti SC", SimSun, serif;
+    }
+    @media (max-width: 820px) {
+      main { grid-template-columns: minmax(0, 1fr); gap: 24px; padding: 28px 0 }
+      header { padding: 14px 0 }
+      h1 { font-size: 28px }
+      label { margin-top: 16px }
+      input { font-size: 16px }
+      .paper { min-height: 0 }
+      #empty { padding: 12px 0 }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
+        <path d="M3 4h11v24H3zM7 9h3M7 23h3M17 6l7-2 6 22-7 2zM19 11l6-2"/>
+      </svg>
+      Borges
+    </div>
+    <small>知识库 &nbsp;/&nbsp; 只读访问</small>
+  </header>
+  <main>
+    <form autocomplete="off">
+      <h1>查看引用原文</h1>
+      <p>从问答引用或检索结果中复制分块 ID，核对原文和出处。</p>
+      <label for="chunk">分块 ID <span>chunkId</span></label>
+      <input id="chunk" placeholder="粘贴分块 UUID" spellcheck="false" autocapitalize="off" required>
+      <label for="key">访问密钥 <span>API Key</span></label>
+      <input id="key" type="password" disabled autocomplete="off" required placeholder="粘贴密钥，不含 Bearer 前缀" aria-describedby="privacy">
+      <p id="privacy" class="hint">密钥仅用于本次读取，提交后自动清空。</p>
+      <div class="actions">
+        <button type="submit" disabled>查看原文</button>
+        <button type="reset">清空</button>
+      </div>
+      <p role="status" id="status"></p>
+    </form>
+    <section class="paper" aria-label="引用原文">
+      <div id="empty">
+        <svg width="88" height="68" viewBox="0 0 88 68" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <path d="M44 17Q29 7 5 10v43q24-3 39 7 15-10 39-7V10q-24-3-39 7v43"/>
+          <path d="M14 22q12-1 21 3m-21 6q12-1 21 3m-21 6q9-1 15 1m24-16q9-4 21-3m-21 12q9-4 21-3m-21 12q6-3 14-3"/>
+        </svg>
+        <h2>等待查阅</h2>
+        <p>这里只显示当前可访问的文档版本。</p>
+      </div>
+      <article hidden>
+        <div class="heading"><h2 id="title" tabindex="-1" dir="auto"></h2><span id="version"></span></div>
+        <p id="anchor"></p>
+        <div id="content" dir="auto"></div>
+      </article>
+    </section>
+  </main>
+  <script nonce="{{nonce}}">
+    const form = document.querySelector("form");
+    const submit = form.querySelector("button[type=submit]");
+    const article = document.querySelector("article");
+    const byId = id => document.getElementById(id);
+    const chunk = byId("chunk");
+    const key = byId("key");
+    const statusLine = byId("status");
+    let pending;
+
+    key.disabled = !window.isSecureContext;
+    submit.disabled = key.disabled;
+    if (key.disabled) byId("privacy").textContent = "请通过 HTTPS 或本机回环地址打开此页。";
+
+    function clearResult() {
+      pending?.abort();
+      pending = null;
+      submit.disabled = key.disabled;
+      statusLine.textContent = "";
+      article.hidden = true;
+      byId("empty").hidden = false;
+      for (const id of ["title", "version", "anchor", "content"]) byId(id).textContent = "";
+    }
+
+    function locationText(anchor) {
+      switch (anchor.kind) {
+        case "page":
+          return ["第 " + anchor.pageNumber + " 页", ...anchor.sectionPath].join(" › ");
+        case "line":
+          return anchor.filePath + " · 第 " + anchor.startLine + "–" + anchor.endLine + " 行";
+        case "time": {
+          const clock = ms => Math.floor(ms / 60000) + ":" + (ms % 60000 / 1000).toFixed(3).padStart(6, "0");
+          return clock(anchor.startMs) + " – " + clock(anchor.endMs) + (anchor.speaker ? " · " + anchor.speaker : "");
+        }
+        default: throw new Error("Unknown anchor");
+      }
+    }
+
+    form.addEventListener("input", clearResult);
+    form.addEventListener("reset", clearResult);
+    window.addEventListener("pagehide", () => form.reset());
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (key.disabled) return;
+      clearResult();
+      const id = chunk.value.trim();
+      const token = key.value.trim();
+      key.value = "";
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) {
+        statusLine.textContent = "分块 ID 格式不正确，请粘贴完整的 UUID。";
+        chunk.focus();
+        return;
+      }
+      if (!token) {
+        statusLine.textContent = "请输入访问密钥。";
+        key.focus();
+        return;
+      }
+      pending = new AbortController();
+      const { signal } = pending;
+      submit.disabled = true;
+      statusLine.textContent = "正在读取…";
+      try {
+        const response = await fetch("/chunks/" + id, {
+          signal, headers: { Authorization: "Bearer " + token },
+          credentials: "omit", cache: "no-store", redirect: "error"
+        });
+        if (signal.aborted) return;
+        if (!response.ok) {
+          statusLine.textContent = response.status === 401 ? "密钥无效，请重新输入。"
+            : [403, 404].includes(response.status) ? "引用不可用，可能已失效或无权查看。"
+            : "读取失败，请稍后重试。";
+          return;
+        }
+        const data = await response.json();
+        if (signal.aborted) return;
+        const anchor = locationText(data.anchor);
+        byId("title").textContent = data.title;
+        byId("version").textContent = "版本 " + data.version;
+        byId("anchor").textContent = anchor;
+        byId("content").textContent = data.content;
+        byId("empty").hidden = true;
+        article.hidden = false;
+        statusLine.textContent = "";
+        byId("title").focus();
+      } catch {
+        if (!signal.aborted) statusLine.textContent = "读取失败，请检查连接后重试。";
+      } finally {
+        if (!signal.aborted) {
+          pending = null;
+          submit.disabled = false;
+        }
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import fastifySwagger from "@fastify/swagger";
 import Fastify, {
   type FastifyBaseLogger,
@@ -211,10 +213,9 @@ export async function createHttpApp(
     }),
   );
 
-  // Credentials are resolved before body parsing, so unauthenticated callers
-  // never reach validation, handlers or domain services.
+  // Authenticate before parsing any protected request, including its body.
   app.addHook("onRequest", async (request) => {
-    if (isPublicHealthCheck(request)) {
+    if (isPublicGet(request)) {
       return;
     }
     servicesByRequest.set(
@@ -230,6 +231,24 @@ export async function createHttpApp(
   app.get("/health", { schema: publicOperationSchema }, async () => ({
     status: "ok",
   }));
+
+  app.get("/viewer", { schema: { hide: true } }, async (_, reply) => {
+    const page = await readFile(
+      new URL("./viewer.html", import.meta.url),
+      "utf8",
+    );
+    const nonce = randomBytes(18).toString("base64");
+    return reply
+      .type("text/html; charset=utf-8")
+      .header("Cache-Control", "no-store")
+      .header("Referrer-Policy", "no-referrer")
+      .header("X-Content-Type-Options", "nosniff")
+      .header(
+        "Content-Security-Policy",
+        `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      )
+      .send(page.replaceAll("{{nonce}}", nonce));
+  });
 
   app.get<{ Querystring: SourceQuery }>(
     "/sources",
@@ -328,13 +347,11 @@ function bearerToken(header: string | undefined): string {
   return token;
 }
 
-function isPublicHealthCheck(request: FastifyRequest): boolean {
-  if (request.method !== "GET") {
-    return false;
-  }
-  const url = request.raw.url ?? request.url;
-  const queryStart = url.indexOf("?");
-  return (queryStart === -1 ? url : url.slice(0, queryStart)) === "/health";
+function isPublicGet(request: FastifyRequest): boolean {
+  const route = request.routeOptions.url;
+  return (
+    request.method === "GET" && (route === "/health" || route === "/viewer")
+  );
 }
 
 function sourceFilter(

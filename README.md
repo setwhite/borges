@@ -55,7 +55,7 @@ export BORGES_API_KEYS="$(node -p 'JSON.stringify([{sha256:require("node:crypto"
 
 长期使用时，为每个身份单独生成随机密钥。服务端只配置 BORGES_API_KEYS，值为单行 JSON 数组，每项包含密钥的 SHA-256 小写十六进制摘要、租户、角色和标签。轮换或撤销后重启进程。不要提交密钥，不要用人类密码代替随机密钥。
 
-- HTTP：请求头使用 `Authorization: Bearer <key>`。只有 `GET /health` 允许匿名访问。远程访问需要 TLS。已移除接受本机文件路径的 `POST /documents`。
+- HTTP：请求头使用 `Authorization: Bearer <key>`。仅健康检查 `GET /health` 和不含数据的查看页 `GET /viewer` 允许匿名访问。远程访问需要 TLS。已移除接受本机文件路径的 `POST /documents`。
 - CLI 和 MCP：本机进程从 BORGES_API_KEY 读取当前凭证，也需要摘要列表。它们直连数据库，只能在可信机器运行。MCP 工具参数不能切换身份。
 - reader 可列出可见信源和文档、检索、问答及查看引用原文。editor 还可在本机入库、查询可见任务。admin 还可创建信源、删除可见文档。角色不绕过租户和 ACL。评测和端到端冒烟脚本需要 default 租户的 admin。
 
@@ -87,13 +87,14 @@ borges ask --source-id "$id" --query 'Borges 把文档写入什么数据库？'
 
 ### 查看引用原文
 
-从问答的 `citations` 或检索命中中取出 `chunkId`。以下三种方式都直接读取分块，不重新检索，不调用模型。
+从问答的 `citations` 或检索命中中取出 `chunkId`。以下方式都直接读取分块，不重新检索，不调用模型。
 
+- 浏览器：[启动 HTTP 服务](#其他入口)后，打开[引用查看页](http://127.0.0.1:3000/viewer)。粘贴分块 ID 和 API Key，不加 `Bearer` 前缀。点击“查看原文”后密钥自动清空。点击“清空”可移除原文并取消未完成的请求。
 - CLI：`borges chunks get --chunk-id "$chunkId" --format text`。去掉 `--format text` 返回 JSON。
 - HTTP：`GET /chunks/{chunkId}`，使用 Bearer 凭证。
 - MCP：调用 `get_chunk`，参数为 `{"chunkId":"<分块 UUID>"}`。
 
-结果包含原文、锚点、文档标题与版本，以及信源、文档和分块 ID。每次读取都按当前身份校验权限。文档被替换或删除后，旧引用与无权读取、不存在的分块一样返回 `resource_not_found`，不会跳转到新版。
+页面展示文档标题、版本、原文和定位信息。接口还返回信源、文档和分块 ID。每次读取都按当前身份校验权限。文档被替换或删除后，旧引用与无权读取、不存在的分块一样返回 `resource_not_found`。页面统一提示引用不可用，不会跳转到新版。
 
 ### 控制精排用量
 

@@ -282,6 +282,36 @@ describe("HTTP API", () => {
     expect(authCalls).toEqual([]);
   });
 
+  it("serves only the empty viewer without credentials and protects the chunk API", async () => {
+    const page = await app.inject({ url: "/viewer" });
+    expect(page.statusCode).toBe(200);
+    expect(page.headers["content-type"]).toContain("text/html");
+    expect(page.headers["cache-control"]).toBe("no-store");
+    expect(page.headers["referrer-policy"]).toBe("no-referrer");
+    const policy = page.headers["content-security-policy"];
+    expect(policy).toContain("connect-src 'self'");
+    expect(policy).toContain("frame-ancestors 'none'");
+    expect(policy).toContain("form-action 'none'");
+    const nonce = /script-src 'nonce-([^']+)'/.exec(String(policy))?.[1];
+    expect(nonce).toBeTruthy();
+    expect(page.body).toContain(`<script nonce="${nonce}">`);
+    expect(page.body).toContain('type="password"');
+    expect(page.body).not.toContain(chunkFixture.content);
+    const next = await authorized({ method: "GET", url: "/viewer" });
+    expect(next.body).not.toContain(API_KEY);
+    expect(next.headers["content-security-policy"]).not.toEqual(policy);
+    expect(authCalls).toEqual([]);
+
+    for (const url of [
+      `/chunks/${CHUNK_ID}`,
+      "/viewer/chunks",
+      "/openapi.json",
+    ]) {
+      expect((await app.inject({ url })).statusCode).toBe(401);
+    }
+    expect(calls.chunkReads).toEqual([]);
+  });
+
   it("requires credentials for the OpenAPI document and documents bearer auth", async () => {
     const denied = await app.inject({ method: "GET", url: "/openapi.json" });
 
