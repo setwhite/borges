@@ -5,7 +5,10 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { eq } from "drizzle-orm";
-import { requireRerankForAsk } from "../src/agent/index.js";
+import {
+  DEFAULT_REFUSAL_THRESHOLD,
+  requireRerankForAsk,
+} from "../src/agent/index.js";
 import { requireMaintenanceKey } from "../src/contracts/access.js";
 import {
   EVAL_SOURCE_IDS,
@@ -101,7 +104,8 @@ async function main(): Promise<void> {
           usage: runtime.rerankUsage,
         },
         agentRefusalThreshold:
-          process.env.AGENT_REFUSAL_THRESHOLD?.trim() || "0.2",
+          process.env.AGENT_REFUSAL_THRESHOLD?.trim() ||
+          String(DEFAULT_REFUSAL_THRESHOLD),
         ingest: result.ingest,
       },
     });

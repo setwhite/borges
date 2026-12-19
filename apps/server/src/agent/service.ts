@@ -19,7 +19,7 @@ import { AGENT_SYSTEM_PROMPT, parseModelAnswer } from "./prompt.js";
 import { createRetrievalTools } from "./tools.js";
 import type { AgentService, AskRequest } from "./types.js";
 
-const DEFAULT_REFUSAL_THRESHOLD = 0.2;
+export const DEFAULT_REFUSAL_THRESHOLD = 0.2;
 const DEFAULT_TOP_K = 5;
 const DEFAULT_MAX_TOOL_CALLS = 8;
 
@@ -54,7 +54,7 @@ export function createAgentService(
   assertPositiveInteger(maxToolCalls, "maxToolCalls");
 
   return {
-    ask: async (request, onSearch) => {
+    ask: async (request, onSearch, onVerification) => {
       validateRequest(request);
       const evidence = createAnswerEvidence(refusalThreshold);
       let toolCallCount = 0;
@@ -86,16 +86,9 @@ export function createAgentService(
           : { tenantId: request.tenantId }),
         ...(request.aclTags === undefined ? {} : { aclTags: request.aclTags }),
         defaultTopK,
-        onHits: (hits, mode) => {
-          onSearch?.({
-            mode,
-            hits: hits.map(({ chunkId, documentId, sourceId }) => ({
-              chunkId,
-              documentId,
-              sourceId,
-            })),
-          });
-          evidence.record(mode, hits);
+        onHits: (hits, mode, query) => {
+          const search = evidence.record(mode, hits, query);
+          if (onSearch) onSearch(structuredClone(search));
         },
       });
       const agent = new Agent({
@@ -134,7 +127,12 @@ export function createAgentService(
         );
       }
       const answer = parseModelAnswer(assistantText(message));
-      return evidence.verify(answer, request, dependencies.reranker);
+      return evidence.verify(
+        answer,
+        request,
+        dependencies.reranker,
+        onVerification,
+      );
     },
   };
 }
@@ -160,7 +158,9 @@ export function createDefaultAgentService(
     reranker: dependencies.reranker ?? createDefaultReranker(env) ?? undefined,
     model: runtime.model,
     streamFn: runtime.streamFn,
-    ...(threshold ? { refusalThreshold: parseThreshold(threshold) } : {}),
+    ...(threshold
+      ? { refusalThreshold: parseRefusalThreshold(threshold) }
+      : {}),
   });
 }
 
@@ -221,8 +221,8 @@ function assertPositiveInteger(value: number, name: string): void {
   }
 }
 
-function parseThreshold(value: string): number {
-  const parsed = Number(value);
+export function parseRefusalThreshold(value: string | null): number {
+  const parsed = value?.trim() ? Number(value) : Number.NaN;
   assertThreshold(parsed);
   return parsed;
 }

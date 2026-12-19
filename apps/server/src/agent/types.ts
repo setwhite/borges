@@ -22,12 +22,25 @@ export interface AskResponse {
 
 export interface AgentSearch {
   mode: RetrievalMode;
-  hits: Pick<SearchHit, "chunkId" | "documentId" | "sourceId">[];
+  query: string;
+  hits: (Pick<SearchHit, "chunkId" | "documentId" | "sourceId"> & {
+    semanticScore?: number | null | undefined;
+  })[];
+}
+
+export interface AgentVerification {
+  proposal: {
+    refused: boolean;
+    hasText: boolean;
+    citationChunkIds: string[];
+  } | null;
+  rgScores: { chunkId: string; score: number | null }[];
 }
 
 export interface AgentService {
   ask(
     request: AskRequest,
     onSearch?: (search: AgentSearch) => void,
+    onVerification?: (verification: AgentVerification) => void,
   ): Promise<AskResponse>;
 }

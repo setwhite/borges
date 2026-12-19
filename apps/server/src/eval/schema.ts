@@ -200,13 +200,32 @@ export const evalRetrievalHitSchema = z.object({
   contentPrefix: z.string(),
 });
 
+// Optional for v3 reports written before citation replay.
 const agentSearchSchema = z.object({
   mode: evalModeSchema,
+  query: nonEmptyString.optional(),
   hits: z.array(
     z.object({
       chunkId: nonEmptyString,
       documentId: nonEmptyString,
       sourceId: nonEmptyString,
+      semanticScore: z.number().finite().nullable().optional(),
+    }),
+  ),
+});
+
+const verificationSchema = z.object({
+  proposal: z
+    .object({
+      refused: z.boolean(),
+      hasText: z.boolean(),
+      citationChunkIds: z.array(z.string()),
+    })
+    .nullable(),
+  rgScores: z.array(
+    z.object({
+      chunkId: nonEmptyString,
+      score: z.number().finite().nullable(),
     }),
   ),
 });
@@ -231,6 +250,7 @@ export const evalQuestionResultSchema = z.object({
       answer: z.string(),
       answerMatched: z.boolean(),
       searches: z.array(agentSearchSchema),
+      verification: verificationSchema.optional(),
       citationCount: z.number().int().nonnegative(),
       citationChunkIds: z.array(nonEmptyString),
       citationDocumentIds: z.array(nonEmptyString),

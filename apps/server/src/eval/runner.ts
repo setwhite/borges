@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { access, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentSearch, AgentService } from "../agent/index.js";
+import type {
+  AgentSearch,
+  AgentService,
+  AgentVerification,
+} from "../agent/index.js";
 import type { IngestionService } from "../ingestion/index.js";
 import type { RetrievalService } from "../retrieval/index.js";
 import {
@@ -396,10 +400,14 @@ async function evaluateQuestion(
   const matchedAgentDocs = new Set<string>();
   if (input.agent) {
     const searches: AgentSearch[] = [];
+    let verification: AgentVerification | undefined;
     const agentStarted = input.clock();
     const response = await input.agent.ask(
       { query: input.question.query, sourceIds: [input.sourceId] },
       (search) => searches.push(search),
+      (value) => {
+        verification = value;
+      },
     );
     const latencyMs = elapsed(agentStarted, input.clock());
 
@@ -429,6 +437,7 @@ async function evaluateQuestion(
     }
     agent = {
       searches,
+      verification,
       refused: response.refused,
       answer: response.answer,
       answerMatched:

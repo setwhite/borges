@@ -5,9 +5,16 @@ import {
   type RetrievalMode,
   type SearchHit,
 } from "../retrieval/index.js";
+import { checkCitations } from "./citations.js";
 import { AgentError } from "./errors.js";
 import type { ModelAnswer } from "./prompt.js";
-import type { AskRequest, AskResponse, Citation } from "./types.js";
+import type {
+  AgentSearch,
+  AgentVerification,
+  AskRequest,
+  AskResponse,
+  Citation,
+} from "./types.js";
 
 const NO_EVIDENCE_ANSWER =
   "No supporting evidence was found in the selected sources, so this question cannot be answered.";
@@ -18,72 +25,91 @@ const UNVERIFIABLE_CITATIONS_ANSWER =
 
 export function createAnswerEvidence(threshold: number) {
   const citations = new Map<string, Citation>();
-  const semanticMatches = new Set<string>();
+  const searches: AgentSearch[] = [];
   const rgHits = new Map<string, SearchHit>();
 
-  function record(mode: RetrievalMode, hits: readonly SearchHit[]) {
+  function record(
+    mode: RetrievalMode,
+    hits: readonly SearchHit[],
+    query: string,
+  ) {
+    const search: AgentSearch = { mode, query, hits: [] };
     for (const hit of hits) {
-      const { chunkId, sourceId, anchor } = hit;
+      const { chunkId, sourceId, documentId, anchor, score } = hit;
       citations.set(chunkId, { chunkId, sourceId, anchor });
-      if (mode === "rg") {
-        rgHits.set(chunkId, hit);
-      } else if (Number.isFinite(hit.score) && hit.score >= threshold) {
-        // The same chunk may score differently across tool queries.
-        semanticMatches.add(chunkId);
-      }
+      if (mode === "rg") rgHits.set(chunkId, hit);
+      search.hits.push({
+        chunkId,
+        sourceId,
+        documentId,
+        ...(mode === "rg"
+          ? {}
+          : { semanticScore: Number.isFinite(score) ? score : null }),
+      });
     }
+    searches.push(search);
+    return search;
   }
 
   async function verify(
     answer: ModelAnswer | null,
     request: AskRequest,
     reranker: Reranker | undefined,
+    onVerification?: (value: AgentVerification) => void,
   ): Promise<AskResponse> {
-    if (citations.size === 0) {
-      return refuse(NO_EVIDENCE_ANSWER);
-    }
-    const rgMatches = await verifyRgHits(reranker, rgHits, request, threshold);
-    if (semanticMatches.size === 0 && rgMatches.size === 0) {
-      return refuse(LOW_RELEVANCE_ANSWER);
-    }
-    if (!answer) {
-      return refuse(UNVERIFIABLE_CITATIONS_ANSWER);
-    }
-    const text = answer.answer.trim();
-    if (answer.refused) {
-      return refuse(text || NO_EVIDENCE_ANSWER);
-    }
-
-    const resolved: Citation[] = [];
-    for (const chunkId of new Set(answer.citationChunkIds)) {
-      const citation = citations.get(chunkId);
-      if (!citation) continue;
-      // A literal hit requires verification even if another tool found it.
-      if (rgHits.has(chunkId) && !rgMatches.has(chunkId)) continue;
-      resolved.push(citation);
-    }
-    const hasRelevantCitation = resolved.some(
-      ({ chunkId }) => semanticMatches.has(chunkId) || rgMatches.has(chunkId),
+    const text = answer?.answer.trim() ?? "";
+    const verification = {
+      proposal: answer
+        ? {
+            refused: answer.refused,
+            hasText: text.length > 0,
+            citationChunkIds: answer.citationChunkIds,
+          }
+        : null,
+      rgScores: await scoreRgHits(reranker, rgHits, request),
+    };
+    const result = checkCitations(
+      searches,
+      verification,
+      threshold,
+      "cited-hit",
     );
-    if (!text || !hasRelevantCitation) {
-      return refuse(UNVERIFIABLE_CITATIONS_ANSWER);
+    onVerification?.(verification);
+    switch (result.reason) {
+      case "no_hits":
+        return refuse(NO_EVIDENCE_ANSWER);
+      case "low_relevance":
+        return refuse(LOW_RELEVANCE_ANSWER);
+      case "model_refusal":
+        return refuse(text || NO_EVIDENCE_ANSWER);
+      case "answered":
+        return {
+          answer: text,
+          refused: false,
+          citations: result.citationChunkIds.map((id) => {
+            const citation = citations.get(id);
+            if (!citation)
+              throw new Error("verified citation missing from search results");
+            return citation;
+          }),
+        };
+      default:
+        return refuse(UNVERIFIABLE_CITATIONS_ANSWER);
     }
-    return { answer: text, citations: resolved, refused: false };
   }
 
   return { record, verify };
 }
 
-async function verifyRgHits(
+async function scoreRgHits(
   reranker: Reranker | undefined,
   hits: ReadonlyMap<string, SearchHit>,
   request: AskRequest,
-  threshold: number,
-): Promise<Set<string>> {
-  const matches = new Set<string>();
-  if (!reranker || hits.size === 0) {
-    return matches;
-  }
+): Promise<AgentVerification["rgScores"]> {
+  const scores: AgentVerification["rgScores"] = [...hits.keys()].map(
+    (chunkId) => ({ chunkId, score: null }),
+  );
+  if (!reranker || hits.size === 0) return scores;
   const { query, tenantId } = request;
   const entries = [...hits.values()];
   let results: RerankScore[];
@@ -108,12 +134,12 @@ async function verifyRgHits(
     );
   }
   for (const { index, score } of results) {
-    const hit = entries[index];
-    if (hit && Number.isFinite(score) && score >= threshold) {
-      matches.add(hit.chunkId);
+    const hit = scores[index];
+    if (hit && Number.isFinite(score)) {
+      hit.score = Math.max(hit.score ?? score, score);
     }
   }
-  return matches;
+  return scores;
 }
 
 function refuse(answer: string): AskResponse {

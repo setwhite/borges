@@ -41,6 +41,7 @@ export {
   type MultiHopTransformOptions,
   transformMultiHopRagDataset,
 } from "./multiHopRag.js";
+export { replayCitations } from "./replay.js";
 export { normalizeWhitespace } from "./sampling.js";
 
 export {

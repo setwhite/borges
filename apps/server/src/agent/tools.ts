@@ -66,7 +66,7 @@ interface RetrievalToolInput {
   tenantId?: string;
   aclTags?: string[];
   defaultTopK: number;
-  onHits(hits: SearchHit[], mode: RetrievalMode): void;
+  onHits(hits: SearchHit[], mode: RetrievalMode, query: string): void;
 }
 
 export function createRetrievalTools(input: RetrievalToolInput): AgentTool[] {
@@ -85,7 +85,7 @@ export function createRetrievalTools(input: RetrievalToolInput): AgentTool[] {
         ...(input.tenantId === undefined ? {} : { tenantId: input.tenantId }),
         ...(input.aclTags === undefined ? {} : { aclTags: input.aclTags }),
       });
-      input.onHits(hits, definition.mode);
+      input.onHits(hits, definition.mode, parsed.query);
       return {
         content: [{ type: "text" as const, text: JSON.stringify(hits) }],
         details: { mode: definition.mode, hitCount: hits.length },

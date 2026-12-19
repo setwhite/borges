@@ -36,6 +36,10 @@ eval *args:
     pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
     pnpm --filter @borges/server exec node dist/smoke/scripts/eval.js --mode full {{args}}
 
+eval-replay *args:
+    pnpm --filter @borges/server exec tsc -p tsconfig.smoke.json
+    node apps/server/dist/smoke/scripts/eval-replay.js {{args}}
+
 parser-serve:
     cd workers/parser && uv run python -m borges_parser.app
 

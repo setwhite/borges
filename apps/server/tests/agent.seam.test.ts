@@ -318,7 +318,7 @@ describe("AgentService", () => {
     },
   );
 
-  it("reports only hit identities for each completed tool search, including empty results", async () => {
+  it("reports queries and scored hit identities without chunk text, including empty results", async () => {
     const { chunk, sourceId, retrieval } = await seedKnowledgeBase();
     const { agent } = createScriptedAgent(retrieval, [
       fauxAssistantMessage(fauxToolCall("search_rg", { query: "notpresent" })),
@@ -339,12 +339,19 @@ describe("AgentService", () => {
 
     expect(response.refused).toBe(false);
     expect(response).not.toHaveProperty("searches");
+    expect(response).not.toHaveProperty("verification");
     expect(searches).toEqual([
-      { mode: "rg", hits: [] },
+      { mode: "rg", query: "notpresent", hits: [] },
       {
         mode: "hybrid",
+        query: AGENT_TOKEN,
         hits: [
-          { sourceId, chunkId: chunk.chunkId, documentId: chunk.documentId },
+          {
+            sourceId,
+            chunkId: chunk.chunkId,
+            documentId: chunk.documentId,
+            semanticScore: expect.any(Number),
+          },
         ],
       },
     ]);

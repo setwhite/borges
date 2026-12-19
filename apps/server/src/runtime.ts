@@ -67,9 +67,13 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
         },
       },
       agent: {
-        async ask(request, onSearch) {
+        async ask(request, onSearch, onVerification) {
           const scope = await authorizeRead(database.db, actor, request);
-          return agent().ask({ ...request, ...scope }, onSearch);
+          return agent().ask(
+            { ...request, ...scope },
+            onSearch,
+            onVerification,
+          );
         },
       },
     };

@@ -2,12 +2,19 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import type {
-  AgentSearch,
-  AgentService,
-  AskRequest,
-  AskResponse,
+import {
+  type AgentSearch,
+  type AgentService,
+  type AskRequest,
+  type AskResponse,
+  createAgentService,
 } from "../src/agent/index.js";
 import {
   EVAL_MANIFEST_FILES,
@@ -29,6 +36,7 @@ import {
   evalReportSchema,
   evalSanitizedReportSchema,
   matchesExpectedSubstrings,
+  replayCitations,
   runEval,
   sanitizeEvalReport,
   transformMultiHopRagDataset,
@@ -1040,6 +1048,7 @@ describe("eval metrics", () => {
             searches: [
               {
                 mode: "rg",
+                query: "SECRET_TOOL_QUERY",
                 hits: [
                   {
                     sourceId: "eval-source",
@@ -1093,6 +1102,7 @@ describe("eval metrics", () => {
       "SECRET_TOOL_CHUNK",
     );
     expect(serialized).not.toContain("SECRET_TOOL_CHUNK");
+    expect(serialized).not.toContain("SECRET_TOOL_QUERY");
     expect(sanitized.results[0]?.agent).not.toHaveProperty("searches");
     expect(sanitized.datasetSources).toEqual(report.datasetSources);
     expect(sanitized.licenses).toEqual([{ name: "unit", license: "MIT" }]);
@@ -1473,6 +1483,7 @@ class FakeAgent implements AgentService {
     const hits = await this.tools.search({ ...request, mode: "rg", topK: 5 });
     onSearch?.({
       mode: "rg",
+      query: request.query,
       hits: hits.map(({ chunkId, documentId, sourceId }) => ({
         chunkId,
         documentId,
@@ -1564,6 +1575,167 @@ async function readManifest(
     documents: { title: string; documentId: string; sha256: string }[];
   };
 }
+
+describe("offline citation replay", () => {
+  async function capture(citationChunkIds = ["weak", "literal"]) {
+    const fixture = await createRunnerFixture();
+    try {
+      const { ingestion, retrieval } = runnerServices();
+      const faux = fauxProvider();
+      const models = createModels();
+      models.setProvider(faux.provider);
+      const model = models.getModel(faux.provider.id, faux.getModel().id);
+      if (!model) throw new Error("missing faux model");
+      faux.setResponses([
+        fauxAssistantMessage(
+          fauxToolCall("search_hybrid", { query: "rewrite" }),
+        ),
+        fauxAssistantMessage(fauxToolCall("search_rg", { query: "literal" })),
+        fauxAssistantMessage(
+          JSON.stringify({
+            answer: "UNVERIFIED_REPLY",
+            refused: false,
+            citationChunkIds,
+          }),
+        ),
+      ]);
+      const agent = createAgentService({
+        model,
+        streamFn: models.streamSimple.bind(models),
+        retrieval: {
+          async search({ mode }) {
+            const hit = {
+              sourceId: EVAL_SOURCE_IDS.en,
+              documentId: "document-1",
+              content: "TOOL_CONTENT",
+              anchor: lineAnchor("en-doc"),
+            };
+            return mode === "rg"
+              ? [{ ...hit, chunkId: "literal", score: 1 }]
+              : [
+                  { ...hit, chunkId: "strong", score: 0.9 },
+                  { ...hit, chunkId: "weak", score: 0.02 },
+                ];
+          },
+        },
+        reranker: { rerank: async () => [{ index: 0, score: 0.01 }] },
+      });
+      const run = await runEval({
+        datasetDir: fixture.dir,
+        sourceIds: EVAL_SOURCE_IDS,
+        ingestion,
+        retrieval,
+        agent,
+        mode: "full",
+        lang: "en",
+        topK: 5,
+      });
+      return buildEvalReport({
+        dataset: run.dataset,
+        results: run.results,
+        run: {
+          ...run,
+          mode: "full",
+          lang: "en",
+          topK: 5,
+          gitCommit: null,
+          models: { llm: "faux", embedding: "stub", rerank: "stub" },
+          agentRefusalThreshold: "0.2",
+        },
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+
+  it("compares the two rules and thresholds on the same serialized model proposal", async () => {
+    const report = await capture();
+    const serialized = JSON.stringify(report);
+    expect(serialized).not.toContain("UNVERIFIED_REPLY");
+    expect(serialized).not.toContain("TOOL_CONTENT");
+    expect(report.results[0]?.agent).toMatchObject({
+      refused: true,
+      citationChunkIds: [],
+      searches: [
+        {
+          query: "rewrite",
+          hits: [{ semanticScore: 0.9 }, { semanticScore: 0.02 }],
+        },
+        { query: "literal", hits: [{ chunkId: "literal" }] },
+      ],
+      verification: {
+        proposal: {
+          refused: false,
+          hasText: true,
+          citationChunkIds: ["weak", "literal"],
+        },
+        rgScores: [{ chunkId: "literal", score: 0.01 }],
+      },
+    });
+    const replay = replayCitations(JSON.parse(serialized));
+    expect(replay).toMatchObject({
+      previous: { falseRefusals: 0 },
+      current: { falseRefusals: 1 },
+      questions: [
+        {
+          previous: "answered",
+          current: "no_relevant_citation",
+          ruleChanged: true,
+        },
+      ],
+    });
+    expect(replayCitations(report, "0.02").questions).toMatchObject([
+      {
+        previous: "answered",
+        current: "answered",
+        ruleChanged: false,
+        thresholdChanged: true,
+      },
+    ]);
+    expect(replayCitations(report, "0.95").questions[0]?.current).toBe(
+      "low_relevance",
+    );
+    expect(JSON.stringify(report)).toBe(serialized);
+    const sanitized = sanitizeEvalReport(report);
+    expect(sanitized.results[0]?.agent).not.toHaveProperty("verification");
+    expect(() => replayCitations(sanitized)).toThrow(/unsanitized/);
+  });
+
+  it("detects a changed citation even if the refusal decision stays the same", async () => {
+    const report = await capture(["strong", "literal", "strong", "weak"]);
+    const agent = report.results[0]?.agent;
+    if (!agent) throw new Error("missing agent");
+    expect(agent.citationChunkIds).toEqual(["strong", "weak"]);
+    expect(replayCitations(report, "0.01").questions[0]).toMatchObject({
+      recorded: "answered",
+      current: "answered",
+      thresholdChanged: true,
+    });
+    agent.citationChunkIds.reverse();
+    expect(() => replayCitations(report)).toThrow(/does not match/);
+  });
+
+  it("fails closed on missing scores, old reports and inconsistent recorded decisions", async () => {
+    const report = await capture();
+    const agent = report.results[0]?.agent;
+    const hit = agent?.searches[0]?.hits[0];
+    if (!agent?.verification || !hit) throw new Error("missing trace");
+    expect(() => replayCitations(report, "1.1")).toThrow(/refusalThreshold/);
+    agent.refused = false;
+    expect(() => replayCitations(report, "0.02")).toThrow(/does not match/);
+    agent.refused = true;
+    hit.semanticScore = undefined;
+    expect(() => replayCitations(report)).toThrow(/missing semantic score/);
+    hit.semanticScore = 0.9;
+    agent.verification.rgScores = [];
+    expect(() => replayCitations(report)).toThrow(/missing rg score/);
+    agent.verification = undefined;
+    expect(evalReportSchema.safeParse(report).success).toBe(true);
+    expect(() => replayCitations(report)).toThrow(/older reports/);
+    report.run.mode = "retrieval-only";
+    expect(() => replayCitations(report)).toThrow(/full/);
+  });
+});
 
 describe("eval runner", () => {
   it("runs full and retrieval-only paths, reuses the manifest and reingests on demand", async () => {
