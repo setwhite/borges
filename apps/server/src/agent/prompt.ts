@@ -13,7 +13,7 @@ export const AGENT_SYSTEM_PROMPT = [
   "Do not wrap the JSON in markdown fences and do not add prose outside it.",
 ].join("\n");
 
-interface ModelAnswer {
+export interface ModelAnswer {
   answer: string;
   citationChunkIds: string[];
   refused: boolean;

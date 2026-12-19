@@ -424,52 +424,145 @@ describe("AgentService", () => {
     expect(response.answer).toContain("relevance threshold");
   });
 
-  it("drops an rg citation whose reranked score is below the threshold", async () => {
+  describe("citation relevance", () => {
     const lowHit: SearchHit = {
       chunkId: "11111111-1111-4111-8111-111111111111",
       documentId: "22222222-2222-4222-8222-222222222222",
       sourceId: "33333333-3333-4333-8333-333333333333",
       content: "export const capitalGainsRate = 0.2;",
-      score: 1,
+      score: 0.05,
       anchor: { kind: "line", filePath: "tax.ts", startLine: 1, endLine: 1 },
     };
     const relevantHit: SearchHit = {
       ...lowHit,
       chunkId: "44444444-4444-4444-8444-444444444444",
       content: "Paris is the capital of France.",
+      score: 0.9,
     };
-    const retrieval: RetrievalService = {
-      search: async (request) =>
-        request.mode === "rg" ? [lowHit, relevantHit] : [],
+    const request = {
+      query: "What is the capital of France?",
+      sourceIds: [lowHit.sourceId],
     };
+
     const reranker: Reranker = {
       rerank: async (input) =>
         input.documents.map((document, index) => ({
           index,
-          score: document.includes("Paris") ? 0.9 : 0.05,
+          score:
+            document === relevantHit.content ? relevantHit.score : lowHit.score,
         })),
     };
-    const { agent } = createScriptedAgent(
-      retrieval,
-      [
-        fauxAssistantMessage(fauxToolCall("search_rg", { query: "capital" })),
-        finalAnswer({
-          answer: "Paris is the capital of France.",
-          citationChunkIds: [lowHit.chunkId],
-          refused: false,
-        }),
-      ],
-      reranker,
+
+    it.each(["hybrid", "hyperedge", "rg"])(
+      "rejects a low-scoring %s citation even when an uncited hit scores highly",
+      async (mode) => {
+        const { agent } = createScriptedAgent(
+          {
+            search: async () =>
+              [lowHit, relevantHit].map((hit) =>
+                mode === "rg" ? { ...hit, score: 1 } : hit,
+              ),
+          },
+          [
+            fauxAssistantMessage(
+              fauxToolCall(`search_${mode}`, { query: "capital" }),
+            ),
+            finalAnswer({
+              answer: "Paris is the capital of France.",
+              citationChunkIds: [lowHit.chunkId],
+              refused: false,
+            }),
+          ],
+          mode === "rg" ? reranker : undefined,
+        );
+
+        const response = await agent.ask(request);
+        expect(response.refused).toBe(true);
+        expect(response.citations).toEqual([]);
+        expect(response.answer).toContain("could not be verified");
+      },
     );
 
-    const response = await agent.ask({
-      query: "What is the capital of France?",
-      sourceIds: [lowHit.sourceId],
+    it("keeps supporting citations when one cited hit reaches the threshold in an earlier search", async () => {
+      const { agent } = createScriptedAgent(
+        {
+          search: async ({ query }) =>
+            query === "France"
+              ? [{ ...relevantHit, score: 0.2 }]
+              : [lowHit, { ...relevantHit, score: 0.05 }],
+        },
+        [
+          fauxAssistantMessage(
+            fauxToolCall("search_hybrid", { query: "France" }),
+          ),
+          fauxAssistantMessage(
+            fauxToolCall("search_hybrid", { query: "capital" }),
+          ),
+          finalAnswer({
+            answer: "Paris is the capital of France.",
+            citationChunkIds: [
+              lowHit.chunkId,
+              relevantHit.chunkId,
+              lowHit.chunkId,
+            ],
+            refused: false,
+          }),
+        ],
+      );
+
+      const response = await agent.ask(request);
+      expect(response.refused).toBe(false);
+      expect(response.citations.map((citation) => citation.chunkId)).toEqual([
+        lowHit.chunkId,
+        relevantHit.chunkId,
+      ]);
     });
 
-    expect(response.refused).toBe(true);
-    expect(response.citations).toEqual([]);
-    expect(response.answer).toContain("could not be verified");
+    it("accepts a verified rg citation but drops other low-scoring literal hits", async () => {
+      const { agent } = createScriptedAgent(
+        { search: async () => [lowHit, relevantHit] },
+        [
+          fauxAssistantMessage(fauxToolCall("search_rg", { query: "capital" })),
+          finalAnswer({
+            answer: "Paris is the capital of France.",
+            citationChunkIds: [lowHit.chunkId, relevantHit.chunkId],
+            refused: false,
+          }),
+        ],
+        reranker,
+      );
+
+      const response = await agent.ask(request);
+      expect(response.refused).toBe(false);
+      expect(response.citations.map((citation) => citation.chunkId)).toEqual([
+        relevantHit.chunkId,
+      ]);
+    });
+
+    it("does not count a semantic hit that also failed rg verification", async () => {
+      const { agent } = createScriptedAgent(
+        {
+          search: async ({ mode }) =>
+            mode === "rg" ? [relevantHit] : [relevantHit, lowHit],
+        },
+        [
+          fauxAssistantMessage(fauxToolCall("search_rg", { query: "capital" })),
+          fauxAssistantMessage(
+            fauxToolCall("search_hybrid", { query: "France" }),
+          ),
+          finalAnswer({
+            answer: "Paris is the capital of France.",
+            citationChunkIds: [relevantHit.chunkId, lowHit.chunkId],
+            refused: false,
+          }),
+        ],
+        { rerank: async () => [{ index: 0, score: 0.05 }] },
+      );
+
+      const response = await agent.ask(request);
+      expect(response.refused).toBe(true);
+      expect(response.citations).toEqual([]);
+    });
   });
 
   it("refuses when every tool call returns no hits", async () => {
