@@ -365,7 +365,7 @@ afterAll(async () => {
   await rm(workDirectory, { recursive: true, force: true });
 });
 
-describe("RetrievalSeam", () => {
+describe("RetrievalService", () => {
   it("keeps RRF scores and shared entity counts without a reranker", async () => {
     const corpus = await seedCorpus({ reranker: null });
     const hybrid = await corpus.search({

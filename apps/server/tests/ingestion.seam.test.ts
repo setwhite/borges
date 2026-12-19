@@ -18,7 +18,7 @@ import {
 } from "../src/indexing/index.js";
 import {
   IngestionError,
-  type IngestionSeam,
+  type IngestionService,
   type ParserWorker,
   createIngestionService,
 } from "../src/ingestion/index.js";
@@ -119,7 +119,7 @@ interface ServiceOverrides {
   mirrorRoot?: string;
 }
 
-function createService(overrides: ServiceOverrides = {}): IngestionSeam {
+function createService(overrides: ServiceOverrides = {}): IngestionService {
   const indexer =
     overrides.indexer ??
     createDocumentIndexer({
@@ -427,7 +427,7 @@ describe("durable ingestion", () => {
       actor,
       parser: pdfParser(["second attempt"]),
     });
-    let takeover: Awaited<ReturnType<IngestionSeam["runNextJob"]>> = null;
+    let takeover: Awaited<ReturnType<IngestionService["runNextJob"]>> = null;
     const stalled = createService({
       actor,
       parser: {
@@ -573,7 +573,7 @@ describe("durable ingestion", () => {
   });
 });
 
-describe("IngestionSeam", () => {
+describe("IngestionService", () => {
   it("rejects a malformed source id before querying Postgres", async () => {
     const service = createService();
 

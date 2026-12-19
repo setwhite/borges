@@ -40,16 +40,16 @@
 ## 验收
 
 - AC1：在仓库根目录运行 `just check`，TypeScript 侧与 Python 侧必须全部通过。TypeScript 侧跑 `biome check`、`tsc --noEmit`、`dependency-cruiser` 与 `vitest run`。Python 侧跑 `ruff check`、`ruff format --check`、`basedpyright` 与 `pytest`。ParadeDB 迁移后 `pgvector` 与 `pg_search` 扩展可用，核心表都含 `tenant_id` 与 `acl` 列。失败判据：任一检查非零退出，或缺预留列。
-- AC2：在 `ParserWorkerSeam` 分别调用 `GET /health` 与 `POST /parse`，输入样例 PDF 与样例音频。两次调用都返回 `200`，响应体通过 `schemas/evidence-ir.schema.json` 校验。PDF 片段带合法 `pageNumber >= 1`，音频片段满足 `startMs < endMs`。传入损坏文件时返回 4xx 或 5xx，错误体为 `{ code, message, retryable }`。失败判据：Schema 校验失败、锚点非法，或错误体缺字段。
-- AC3：经 `IngestionSeam` 向同一信源重复提交相同文件两次，数据库只保留 1 条文档记录与 1 份分块。提交同名修改版文件后，检索旧版独有词条返回 0 条，检索新版独有词条命中新版本分块。失败判据：出现重复分块，或旧版本仍出现在检索结果里。
-- AC4：经 `IngestionSeam` 同批提交 1 个损坏文件与 1 个正常文件。损坏文件的 `IngestionJob` 最终状态为 `FAILED`，错误码非空。正常文件流转到 `READY`，可以检索。失败判据：整批中断，或状态未落盘。
-- AC5：经 `RetrievalSeam` 对已入库的 PDF、音频与代码语料分别执行 `hybrid`、`hyperedge` 与 `rg` 检索。三种模式都返回命中列表，每条带完整锚点，取值 `page`、`time` 或 `line`。传入不匹配的 `tenantId` 或 `aclTags` 时返回 0 条。模拟某路检索故障时抛出明确错误，不返回空数组。失败判据：任一模式无命中、锚点缺失、预过滤失效，或静默吞掉异常。
-- AC6：经 `AgentSeam` 提问语料内事实，返回 `refused: false` 与 `citations` 非空。每条引用的 `chunkId` 与 `anchor` 都与库内记录一致。提问语料外无关问题时返回 `refused: true`，`citations` 为空。失败判据：出现无法回溯的引用，或库外问题未拒答。
-- AC7：经 `InterfaceSeam` 分别调用 HTTP REST API、MCP Server 与 `borges` CLI。MCP Server 需验上述四个工具。CLI 需验默认 JSON 输出与 `--format text`。三者返回的结构化数据与领域层一致。CLI 传入非法参数时返回非零退出码与 JSON 错误信封。失败判据：协议字段漂移，或错误退出码为 0。
+- AC2：向解析服务分别请求 `GET /health` 与 `POST /parse`，输入样例 PDF 与样例音频。两次调用都返回 `200`，响应体通过 `schemas/evidence-ir.schema.json` 校验。PDF 片段带合法 `pageNumber >= 1`，音频片段满足 `startMs < endMs`。传入损坏文件时返回 4xx 或 5xx，错误体为 `{ code, message, retryable }`。失败判据：Schema 校验失败、锚点非法，或错误体缺字段。
+- AC3：经 `IngestionService` 向同一信源重复提交相同文件两次，数据库只保留 1 条文档记录与 1 份分块。提交同名修改版文件后，检索旧版独有词条返回 0 条，检索新版独有词条命中新版本分块。失败判据：出现重复分块，或旧版本仍出现在检索结果里。
+- AC4：经 `IngestionService` 同批提交 1 个损坏文件与 1 个正常文件。损坏文件的 `IngestionJob` 最终状态为 `FAILED`，错误码非空。正常文件流转到 `READY`，可以检索。失败判据：整批中断，或状态未落盘。
+- AC5：经 `RetrievalService` 对已入库的 PDF、音频与代码语料分别执行 `hybrid`、`hyperedge` 与 `rg` 检索。三种模式都返回命中列表，每条带完整锚点，取值 `page`、`time` 或 `line`。传入不匹配的 `tenantId` 或 `aclTags` 时返回 0 条。模拟某路检索故障时抛出明确错误，不返回空数组。失败判据：任一模式无命中、锚点缺失、预过滤失效，或静默吞掉异常。
+- AC6：经 `AgentService` 提问语料内事实，返回 `refused: false` 与 `citations` 非空。每条引用的 `chunkId` 与 `anchor` 都与库内记录一致。提问语料外无关问题时返回 `refused: true`，`citations` 为空。失败判据：出现无法回溯的引用，或库外问题未拒答。
+- AC7：分别调用 HTTP REST API、MCP Server 与 `borges` CLI。MCP Server 需验上述四个工具。CLI 需验默认 JSON 输出与 `--format text`。三者返回的结构化数据与领域层一致。CLI 传入非法参数时返回非零退出码与 JSON 错误信封。失败判据：协议字段漂移，或错误退出码为 0。
 
 ## 不做的
 
 - 不做 Web 前端工作台与桌面客户端。
 - 不做用户登录、多租户鉴权与 RBAC 管理后台。只在 Schema 与检索查询中预留 `tenant_id` 与 `acl` 字段。
-- Phase 1 不做本地视频抽帧流水线、在线视频链接抓取、Office 文档解析与独立图片解析。Office 解析指 Docling 与 MarkItDown。以上全部留待 Phase 2 挂到同一 `ParserWorkerSeam`。
+- Phase 1 不做本地视频抽帧流水线、在线视频链接抓取、Office 文档解析与独立图片解析。Office 解析指 Docling 与 MarkItDown。以上全部留待 Phase 2 挂到同一解析服务。
 - Phase 1 不做评测看板和智能体写操作审批流（HITL）。

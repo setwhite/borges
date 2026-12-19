@@ -8,7 +8,7 @@ import type {
   SubmitDocumentInput,
 } from "../../ingestion/index.js";
 import type { RetrievalMode, SearchRequest } from "../../retrieval/index.js";
-import type { InterfaceDependencies } from "../dependencies.js";
+import type { CliServices } from "../dependencies.js";
 import {
   DEFAULT_TOP_K,
   MAX_TOP_K,
@@ -122,10 +122,7 @@ interface DeleteOptions extends FormatOptions {
   yes: boolean;
 }
 
-export function createCli(
-  deps: InterfaceDependencies,
-  io: Partial<CliIO> = {},
-): Cli {
+export function createCli(deps: CliServices, io: Partial<CliIO> = {}): Cli {
   const writeOut = io.stdout ?? ((text: string) => process.stdout.write(text));
   const writeErr = io.stderr ?? ((text: string) => process.stderr.write(text));
   return {
@@ -152,7 +149,7 @@ export function createCli(
 }
 
 function buildProgram(
-  deps: InterfaceDependencies,
+  deps: CliServices,
   write: (text: string) => void,
   writeErr: (text: string) => void,
   context: RunContext,
@@ -437,7 +434,7 @@ interface WorkerStop {
 }
 
 async function runWorker(
-  deps: InterfaceDependencies,
+  deps: CliServices,
   writers: WorkerWriters,
   context: RunContext,
 ): Promise<void> {

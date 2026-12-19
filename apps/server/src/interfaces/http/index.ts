@@ -14,12 +14,12 @@ import type {
   SourceFilter,
 } from "../../ingestion/index.js";
 import type { RetrievalMode } from "../../retrieval/index.js";
-import type { InterfaceDependencies } from "../dependencies.js";
+import type { HttpServices } from "../dependencies.js";
 import { toInterfaceError } from "../errors.js";
 import { MAX_TOP_K, MIN_TOP_K, buildSearchRequest } from "../searchRequest.js";
 
 export interface HttpAppOptions {
-  authenticate: (apiKey: string | undefined) => InterfaceDependencies;
+  authenticate: (apiKey: string | undefined) => HttpServices;
   loggerInstance?: FastifyBaseLogger;
 }
 
@@ -163,9 +163,9 @@ export async function createHttpApp(
         ajv: AJV_OPTIONS,
       })
     : Fastify({ logger: false, ajv: AJV_OPTIONS });
-  const depsByRequest = new WeakMap<FastifyRequest, InterfaceDependencies>();
-  const requestDeps = (request: FastifyRequest): InterfaceDependencies => {
-    const deps = depsByRequest.get(request);
+  const servicesByRequest = new WeakMap<FastifyRequest, HttpServices>();
+  const requestServices = (request: FastifyRequest): HttpServices => {
+    const deps = servicesByRequest.get(request);
     if (deps === undefined) {
       throw new AccessError("unauthenticated");
     }
@@ -177,7 +177,7 @@ export async function createHttpApp(
       info: {
         title: "Borges API",
         description:
-          "Thin HTTP shell over the ingestion, retrieval and agent seams.",
+          "Manage sources and documents, search the knowledge base and ask questions.",
         version: "0.1.0",
       },
       components: {
@@ -217,7 +217,7 @@ export async function createHttpApp(
     if (isPublicHealthCheck(request)) {
       return;
     }
-    depsByRequest.set(
+    servicesByRequest.set(
       request,
       options.authenticate(bearerToken(request.headers.authorization)),
     );
@@ -235,7 +235,7 @@ export async function createHttpApp(
     "/sources",
     { schema: { querystring: sourceQuerySchema } },
     async (request) =>
-      await requestDeps(request).ingestion.listSources(
+      await requestServices(request).ingestion.listSources(
         sourceFilter(request.query.tenantId, request.query.aclTags),
       ),
   );
@@ -247,7 +247,7 @@ export async function createHttpApp(
       reply
         .status(201)
         .send(
-          await requestDeps(request).ingestion.createSource(
+          await requestServices(request).ingestion.createSource(
             createSourceInput(request.body),
           ),
         ),
@@ -257,13 +257,13 @@ export async function createHttpApp(
     "/sources/:sourceId/documents",
     { schema: { querystring: documentsQuerySchema } },
     async (request) =>
-      await requestDeps(request).ingestion.listDocuments(
+      await requestServices(request).ingestion.listDocuments(
         listDocumentsInput(request.params.sourceId, request.query),
       ),
   );
 
   app.get<{ Params: JobParams }>("/jobs/:jobId", async (request, reply) => {
-    const job = await requestDeps(request).ingestion.getJob(
+    const job = await requestServices(request).ingestion.getJob(
       request.params.jobId,
     );
     if (!job) {
@@ -280,7 +280,7 @@ export async function createHttpApp(
   app.delete<{ Params: DocumentParams }>(
     "/documents/:documentId",
     async (request, reply) => {
-      await requestDeps(request).ingestion.deleteDocument(
+      await requestServices(request).ingestion.deleteDocument(
         request.params.documentId,
       );
       return reply.status(204).send();
@@ -291,7 +291,7 @@ export async function createHttpApp(
     "/search",
     { schema: { body: searchSchema } },
     async (request) =>
-      await requestDeps(request).retrieval.search(
+      await requestServices(request).retrieval.search(
         buildSearchRequest(request.body),
       ),
   );
@@ -300,7 +300,7 @@ export async function createHttpApp(
     "/ask",
     { schema: { body: askSchema } },
     async (request) =>
-      await requestDeps(request).agent.ask(askRequest(request.body)),
+      await requestServices(request).agent.ask(askRequest(request.body)),
   );
 
   return app;

@@ -13,8 +13,8 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   AgentError,
-  type AgentSeam,
   type AgentSearch,
+  type AgentService,
   createAgentService,
   createDefaultAgentService,
   createOpenAiCompatibleRuntime,
@@ -31,7 +31,7 @@ import {
   type RerankScore,
   type Reranker,
   RetrievalError,
-  type RetrievalSeam,
+  type RetrievalService,
   type SearchHit,
   createRetrievalService,
 } from "../src/retrieval/index.js";
@@ -99,7 +99,7 @@ class RecordingReranker extends OverlapReranker {
 
 interface KnowledgeBase {
   sourceId: string;
-  retrieval: RetrievalSeam;
+  retrieval: RetrievalService;
   chunk: SearchHit;
 }
 
@@ -161,10 +161,10 @@ async function seedKnowledgeBase(): Promise<KnowledgeBase> {
 }
 
 function createScriptedAgent(
-  retrieval: RetrievalSeam,
+  retrieval: RetrievalService,
   responses: AssistantMessage[],
   reranker?: Reranker,
-): { agent: AgentSeam; callCount: () => number } {
+): { agent: AgentService; callCount: () => number } {
   const faux = fauxProvider();
   const models = createModels();
   models.setProvider(faux.provider);
@@ -212,7 +212,7 @@ afterAll(async () => {
   await rm(workDirectory, { recursive: true, force: true });
 });
 
-describe("AgentSeam", () => {
+describe("AgentService", () => {
   it("builds the default OpenAI-compatible model runtime from env", () => {
     const runtime = createOpenAiCompatibleRuntime({
       OPENAI_API_KEY: "test-key",
@@ -438,7 +438,7 @@ describe("AgentSeam", () => {
       chunkId: "44444444-4444-4444-8444-444444444444",
       content: "Paris is the capital of France.",
     };
-    const retrieval: RetrievalSeam = {
+    const retrieval: RetrievalService = {
       search: async (request) =>
         request.mode === "rg" ? [lowHit, relevantHit] : [],
     };
@@ -525,7 +525,7 @@ describe("AgentSeam", () => {
       score: 1,
       anchor: { kind: "line", filePath: "tax.ts", startLine: 1, endLine: 1 },
     };
-    const retrieval: RetrievalSeam = {
+    const retrieval: RetrievalService = {
       search: async (request) => (request.mode === "rg" ? [hit] : []),
     };
     const reranker: Reranker = {

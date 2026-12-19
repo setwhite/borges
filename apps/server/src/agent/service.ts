@@ -9,7 +9,7 @@ import {
   type RerankScore,
   type Reranker,
   RetrievalError,
-  type RetrievalSeam,
+  type RetrievalService,
   type SearchHit,
   createDefaultReranker,
   rerankSettings,
@@ -18,7 +18,12 @@ import { AgentError } from "./errors.js";
 import { createOpenAiCompatibleRuntime } from "./model.js";
 import { AGENT_SYSTEM_PROMPT, parseModelAnswer } from "./prompt.js";
 import { createRetrievalTools } from "./tools.js";
-import type { AgentSeam, AskRequest, AskResponse, Citation } from "./types.js";
+import type {
+  AgentService,
+  AskRequest,
+  AskResponse,
+  Citation,
+} from "./types.js";
 
 const DEFAULT_REFUSAL_THRESHOLD = 0.2;
 const DEFAULT_TOP_K = 5;
@@ -34,7 +39,7 @@ const TOOL_LIMIT_REASON =
   "Tool call budget exhausted; refuse instead of searching again.";
 
 export interface AgentDependencies {
-  retrieval: RetrievalSeam;
+  retrieval: RetrievalService;
   reranker?: Reranker | undefined;
   model: Model<Api>;
   streamFn: StreamFn;
@@ -44,12 +49,14 @@ export interface AgentDependencies {
 }
 
 export interface DefaultAgentDependencies {
-  retrieval: RetrievalSeam;
+  retrieval: RetrievalService;
   reranker?: Reranker | null;
   env?: NodeJS.ProcessEnv;
 }
 
-export function createAgentService(dependencies: AgentDependencies): AgentSeam {
+export function createAgentService(
+  dependencies: AgentDependencies,
+): AgentService {
   const refusalThreshold =
     dependencies.refusalThreshold ?? DEFAULT_REFUSAL_THRESHOLD;
   const defaultTopK = dependencies.defaultTopK ?? DEFAULT_TOP_K;
@@ -197,7 +204,7 @@ export function requireRerankForAsk(env: NodeJS.ProcessEnv) {
 
 export function createDefaultAgentService(
   dependencies: DefaultAgentDependencies,
-): AgentSeam {
+): AgentService {
   const env = dependencies.env ?? process.env;
   requireRerankForAsk(env);
   const runtime = createOpenAiCompatibleRuntime(env);

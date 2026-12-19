@@ -28,7 +28,7 @@ export interface SearchRequest {
   aclTags?: string[];
 }
 
-export interface RetrievalSeam {
+export interface RetrievalService {
   search(request: SearchRequest): Promise<SearchHit[]>;
 }
 
@@ -45,7 +45,7 @@ const DEFAULT_RG_TIMEOUT_MS = 10_000;
 
 export function createRetrievalService(
   dependencies: RetrievalDependencies,
-): RetrievalSeam {
+): RetrievalService {
   const { db } = dependencies;
   const rgPath = dependencies.rgPath ?? "rg";
   const rgTimeoutMs = dependencies.rgTimeoutMs ?? DEFAULT_RG_TIMEOUT_MS;
@@ -121,7 +121,7 @@ export interface DefaultRetrievalDependencies {
 
 export function createDefaultRetrievalService(
   dependencies: DefaultRetrievalDependencies,
-): RetrievalSeam {
+): RetrievalService {
   const env = dependencies.env ?? process.env;
   return createRetrievalService({
     db: dependencies.db,

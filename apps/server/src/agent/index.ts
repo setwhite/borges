@@ -1,5 +1,5 @@
 export type {
-  AgentSeam,
+  AgentService,
   AgentSearch,
   AskRequest,
   AskResponse,

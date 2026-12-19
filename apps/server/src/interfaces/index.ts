@@ -1,4 +1,9 @@
-export type { InterfaceDependencies } from "./dependencies.js";
+export type {
+  CliServices,
+  HttpServices,
+  McpServices,
+  SessionServices,
+} from "./dependencies.js";
 export {
   type HttpAppOptions,
   createHttpApp,

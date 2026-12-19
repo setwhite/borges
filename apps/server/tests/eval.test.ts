@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type {
-  AgentSeam,
   AgentSearch,
+  AgentService,
   AskRequest,
   AskResponse,
 } from "../src/agent/index.js";
@@ -16,6 +16,7 @@ import {
   type EvalCategory,
   type EvalDataset,
   type EvalDocument,
+  type EvalIngestion,
   type EvalLang,
   type EvalQuestion,
   type EvalQuestionResult,
@@ -36,13 +37,11 @@ import {
 import type {
   DocumentView,
   IngestionJobView,
-  IngestionSeam,
   ListDocumentsInput,
-  SourceView,
   SubmitDocumentInput,
 } from "../src/ingestion/index.js";
 import type {
-  RetrievalSeam,
+  RetrievalService,
   SearchHit,
   SearchRequest,
 } from "../src/retrieval/index.js";
@@ -1287,15 +1286,7 @@ function lineAnchor(filePath: string): SearchHit["anchor"] {
   return { kind: "line", filePath, startLine: 1, endLine: 1 };
 }
 
-class FakeIngestion implements IngestionSeam {
-  async enqueueDocument(): Promise<never> {
-    throw new Error("eval must wait for ingestion");
-  }
-
-  async runNextJob(): Promise<never> {
-    throw new Error("eval must not run the queue");
-  }
-
+class FakeIngestion implements EvalIngestion {
   async checkIndexProfile(_sourceId: string): Promise<string> {
     return SHA_A;
   }
@@ -1332,10 +1323,6 @@ class FakeIngestion implements IngestionSeam {
     };
   }
 
-  async getJob(): Promise<IngestionJobView | null> {
-    return null;
-  }
-
   async deleteDocument(documentId: string): Promise<void> {
     this.deleted.push(documentId);
     for (const [title, document] of this.documents) {
@@ -1343,14 +1330,6 @@ class FakeIngestion implements IngestionSeam {
         this.documents.delete(title);
       }
     }
-  }
-
-  async listSources(): Promise<SourceView[]> {
-    return [];
-  }
-
-  async createSource(): Promise<SourceView> {
-    throw new Error("FakeIngestion.createSource is not used");
   }
 
   async listDocuments({
@@ -1362,7 +1341,7 @@ class FakeIngestion implements IngestionSeam {
   }
 }
 
-class FakeRetrieval implements RetrievalSeam {
+class FakeRetrieval implements RetrievalService {
   readonly calls: SearchRequest[] = [];
 
   constructor(
@@ -1395,12 +1374,12 @@ class FakeRetrieval implements RetrievalSeam {
   }
 }
 
-class FakeAgent implements AgentSeam {
+class FakeAgent implements AgentService {
   readonly calls: AskRequest[] = [];
 
   constructor(
     private readonly responses: Map<string, AskResponse>,
-    private readonly tools: RetrievalSeam,
+    private readonly tools: RetrievalService,
   ) {}
 
   async ask(
@@ -1445,7 +1424,7 @@ function refused(): AskResponse {
   return { answer: "refused", refused: true, citations: [] };
 }
 
-function runnerSeams(options?: {
+function runnerServices(options?: {
   qPassHits?: string[];
   qPassCitations?: string[];
 }): {
@@ -1511,7 +1490,7 @@ describe("eval runner", () => {
   it("runs full and retrieval-only paths, reuses the manifest and reingests on demand", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval, agent } = runnerSeams();
+      const { ingestion, retrieval, agent } = runnerServices();
       const common = {
         datasetDir: fixture.dir,
         sourceIds: RUNNER_SOURCE_IDS,
@@ -1677,7 +1656,7 @@ describe("eval runner", () => {
   it("refreshes changed IDs and only submits missing or changed content", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       const options = {
         ingestion,
         retrieval,
@@ -1728,7 +1707,7 @@ describe("eval runner", () => {
   it("isolates language sources and keeps the other manifest", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       const common = {
         datasetDir: fixture.dir,
         sourceIds: RUNNER_SOURCE_IDS,
@@ -1826,7 +1805,7 @@ describe("eval runner", () => {
   it("preflights all profiles before source creation or reingesting either language", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       const options = {
         ingestion,
         retrieval,
@@ -1866,7 +1845,7 @@ describe("eval runner", () => {
   it("checks the profile again before reusing or deleting IDs listed after preflight", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       const options = {
         ingestion,
         retrieval,
@@ -1899,7 +1878,7 @@ describe("eval runner", () => {
     async (schemaVersion) => {
       const fixture = await createRunnerFixture();
       try {
-        const { ingestion, retrieval } = runnerSeams();
+        const { ingestion, retrieval } = runnerServices();
         const file =
           schemaVersion === 1 ? "ingest-manifest.json" : EVAL_MANIFEST_FILES.zh;
         const stale = JSON.stringify({
@@ -1937,7 +1916,7 @@ describe("eval runner", () => {
   it("prunes stale documents only from a verified index manifest", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       ingestion.documents.set("stale-document", {
         title: "stale-document",
         sourceId: RUNNER_SOURCE_IDS.zh,
@@ -2003,9 +1982,9 @@ describe("eval runner", () => {
   it("keeps full attribution and citation scores stable when only baseline retrieval changes", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const seams = runnerSeams();
+      const services = runnerServices();
       const options = {
-        ...seams,
+        ...services,
         datasetDir: fixture.dir,
         sourceIds: RUNNER_SOURCE_IDS,
         topK: 1,
@@ -2026,7 +2005,7 @@ describe("eval runner", () => {
       expect(empty.results.map(({ agent }) => agent)).toEqual(
         baseline.results.map(({ agent }) => agent),
       );
-      const doc = seams.ingestion.documents.get("zh-pass");
+      const doc = services.ingestion.documents.get("zh-pass");
       expect(empty.results[0]).toMatchObject({
         attribution: "pass",
         agent: {
@@ -2049,7 +2028,7 @@ describe("eval runner", () => {
   it("rejects a citation seen only in the baseline, even for a document seen by the agent", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, agent } = runnerSeams({
+      const { ingestion, agent } = runnerServices({
         qPassHits: ["noise", "zh-pass"],
       });
       const run = await runEval({
@@ -2080,7 +2059,7 @@ describe("eval runner", () => {
   it("requires citations to point at an expected document", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval, agent } = runnerSeams({
+      const { ingestion, retrieval, agent } = runnerServices({
         qPassHits: ["zh-pass", "noise"],
         qPassCitations: ["chunk-noise-1"],
       });
@@ -2105,10 +2084,10 @@ describe("eval runner", () => {
     }
   });
 
-  it("requires an agent seam in full mode", async () => {
+  it("requires an agent service in full mode", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       await expect(
         runEval({
           datasetDir: fixture.dir,
@@ -2118,7 +2097,7 @@ describe("eval runner", () => {
           ingestion,
           retrieval,
         }),
-      ).rejects.toThrow("full eval mode requires an agent seam");
+      ).rejects.toThrow("full eval mode requires an agent service");
     } finally {
       await fixture.cleanup();
     }
@@ -2127,7 +2106,7 @@ describe("eval runner", () => {
   it("rejects a corpus file whose sha256 no longer matches the dataset", async () => {
     const fixture = await createRunnerFixture();
     try {
-      const { ingestion, retrieval } = runnerSeams();
+      const { ingestion, retrieval } = runnerServices();
       const target = fixture.dataset.documents[0];
       if (!target) {
         throw new Error("fixture has no documents");

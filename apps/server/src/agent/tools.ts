@@ -2,7 +2,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { z } from "zod";
 import type {
   RetrievalMode,
-  RetrievalSeam,
+  RetrievalService,
   SearchHit,
 } from "../retrieval/index.js";
 
@@ -61,7 +61,7 @@ const TOOL_DEFINITIONS: readonly ToolDefinition[] = [
 ];
 
 interface RetrievalToolInput {
-  retrieval: RetrievalSeam;
+  retrieval: RetrievalService;
   sourceIds: string[];
   tenantId?: string;
   aclTags?: string[];

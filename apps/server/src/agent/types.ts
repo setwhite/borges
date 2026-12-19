@@ -25,7 +25,7 @@ export interface AgentSearch {
   hits: Pick<SearchHit, "chunkId" | "documentId" | "sourceId">[];
 }
 
-export interface AgentSeam {
+export interface AgentService {
   ask(
     request: AskRequest,
     onSearch?: (search: AgentSearch) => void,

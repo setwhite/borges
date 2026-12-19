@@ -54,6 +54,7 @@ export {
 } from "./metrics.js";
 
 export {
+  type EvalIngestion,
   type EvalRunResult,
   type EvalRunnerDependencies,
   EVAL_MANIFEST_FILES,

@@ -23,7 +23,8 @@ import {
   type SubmitDocumentInput,
 } from "../src/ingestion/index.js";
 import {
-  type InterfaceDependencies,
+  type CliServices,
+  type HttpServices,
   createCli,
   createHttpApp,
   createMcpServer,
@@ -119,9 +120,8 @@ const calls: RecordedCalls = {
 let retrievalError: unknown = null;
 let ingestionError: unknown = null;
 
-const deps: InterfaceDependencies = {
+const deps: CliServices = {
   ingestion: {
-    checkIndexProfile: async () => "a".repeat(64),
     listSources: async (filter) => {
       calls.sourceFilters.push(filter);
       if (ingestionError) {
@@ -185,7 +185,7 @@ const reporterSource: SourceView = {
   tenantId: "reporter",
 };
 
-const reporterDeps: InterfaceDependencies = {
+const reporterDeps: HttpServices = {
   ...deps,
   ingestion: {
     ...deps.ingestion,
@@ -196,7 +196,7 @@ const reporterDeps: InterfaceDependencies = {
   },
 };
 
-function authenticate(apiKey: string | undefined): InterfaceDependencies {
+function authenticate(apiKey: string | undefined): HttpServices {
   authCalls.push(apiKey);
   if (apiKey === API_KEY) {
     return deps;
@@ -254,7 +254,7 @@ beforeEach(() => {
   resetCalls();
 });
 
-describe("InterfaceSeam HTTP", () => {
+describe("HTTP API", () => {
   it("serves health without credentials and without authenticating", async () => {
     const response = await app.inject({ method: "GET", url: "/health" });
 
@@ -397,7 +397,7 @@ describe("InterfaceSeam HTTP", () => {
     expect(reporterFilters).toEqual([{ tenantId: "reporter" }]);
   });
 
-  it("lists sources through the ingestion seam", async () => {
+  it("lists sources through the ingestion service", async () => {
     const response = await authorized({
       method: "GET",
       url: "/sources?tenantId=default&aclTags=finance",
@@ -411,7 +411,7 @@ describe("InterfaceSeam HTTP", () => {
     expect(authCalls).toEqual([API_KEY]);
   });
 
-  it("creates a source through the ingestion seam with HTTP 201", async () => {
+  it("creates a source through the ingestion service with HTTP 201", async () => {
     const response = await authorized({
       method: "POST",
       url: "/sources",
@@ -447,7 +447,7 @@ describe("InterfaceSeam HTTP", () => {
     expect(calls.documents).toEqual([]);
   });
 
-  it("lists documents through the ingestion seam", async () => {
+  it("lists documents through the ingestion service", async () => {
     const response = await authorized({
       method: "GET",
       url: `/sources/${SOURCE_ID}/documents?tenantId=acme&aclTags=finance&includeInactive=true`,
@@ -491,7 +491,7 @@ describe("InterfaceSeam HTTP", () => {
     });
   });
 
-  it("searches through the retrieval seam and defaults topK", async () => {
+  it("searches through the retrieval service and defaults topK", async () => {
     const response = await authorized({
       method: "POST",
       url: "/search",
@@ -514,7 +514,7 @@ describe("InterfaceSeam HTTP", () => {
     ]);
   });
 
-  it("answers through the agent seam", async () => {
+  it("answers through the agent service", async () => {
     const response = await authorized({
       method: "POST",
       url: "/ask",
@@ -663,7 +663,7 @@ describe("InterfaceSeam HTTP", () => {
   });
 });
 
-describe("InterfaceSeam MCP", () => {
+describe("MCP tools", () => {
   let server: ReturnType<typeof createMcpServer>;
   let client: Client;
 
@@ -805,7 +805,7 @@ describe("InterfaceSeam MCP", () => {
   });
 });
 
-describe("InterfaceSeam CLI", () => {
+describe("CLI commands", () => {
   it("prints the JSON envelope for sources list", async () => {
     const { code, stdout, stderr } = await runCli(["sources", "list"]);
 

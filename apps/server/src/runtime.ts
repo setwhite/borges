@@ -1,13 +1,13 @@
 import type { FastifyInstance } from "fastify";
 import { type Logger, pino } from "pino";
-import { type AgentSeam, createDefaultAgentService } from "./agent/index.js";
+import { type AgentService, createDefaultAgentService } from "./agent/index.js";
 import { type Principal, createAuthenticator } from "./contracts/access.js";
 import { createIngestionService } from "./ingestion/index.js";
-import type { InterfaceDependencies } from "./interfaces/dependencies.js";
+import type { SessionServices } from "./interfaces/dependencies.js";
 import { createHttpApp } from "./interfaces/http/index.js";
 import {
   type RerankUsage,
-  type RetrievalSeam,
+  type RetrievalService,
   createDefaultReranker,
   createDefaultRetrievalService,
 } from "./retrieval/index.js";
@@ -19,7 +19,7 @@ export interface AppRuntimeOptions {
 }
 
 export interface AppRuntime {
-  deps: InterfaceDependencies;
+  deps: SessionServices;
   database: Database;
   logger: Logger;
   readonly rerankUsage: RerankUsage | null;
@@ -36,14 +36,14 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
   const reranker = memoize(() =>
     createDefaultReranker(env, (usage) => logger.debug(usage, "rerank totals")),
   );
-  const retrieval = memoize<RetrievalSeam>(() =>
+  const retrieval = memoize<RetrievalService>(() =>
     createDefaultRetrievalService({
       db: database.db,
       env,
       reranker: reranker(),
     }),
   );
-  const agent = memoize<AgentSeam>(() =>
+  const agent = memoize<AgentService>(() =>
     createDefaultAgentService({
       get retrieval() {
         return retrieval();
@@ -52,7 +52,7 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
       reranker: reranker(),
     }),
   );
-  function session(actor: Principal): InterfaceDependencies {
+  function servicesFor(actor: Principal): SessionServices {
     return {
       ingestion: createIngestionService({
         db: database.db,
@@ -76,16 +76,18 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
   }
 
   // CLI and stdio handle authentication errors inside their normal error envelopes.
-  const local = memoize(() => session(authenticate(env.BORGES_API_KEY)));
-  const deps: InterfaceDependencies = {
+  const localServices = memoize(() =>
+    servicesFor(authenticate(env.BORGES_API_KEY)),
+  );
+  const deps: SessionServices = {
     get ingestion() {
-      return local().ingestion;
+      return localServices().ingestion;
     },
     get retrieval() {
-      return local().retrieval;
+      return localServices().retrieval;
     },
     get agent() {
-      return local().agent;
+      return localServices().agent;
     },
   };
   return {
@@ -97,7 +99,7 @@ export function createAppRuntime(options: AppRuntimeOptions = {}): AppRuntime {
     },
     http: () =>
       createHttpApp({
-        authenticate: (key) => session(authenticate(key)),
+        authenticate: (key) => servicesFor(authenticate(key)),
         loggerInstance: logger,
       }),
     close: async () => {

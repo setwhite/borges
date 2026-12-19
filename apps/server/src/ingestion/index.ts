@@ -121,7 +121,7 @@ export interface SourceView {
   createdAt: string;
 }
 
-export interface IngestionSeam {
+export interface IngestionService {
   checkIndexProfile(sourceId: string): Promise<string>;
   submitDocument(input: SubmitDocumentInput): Promise<IngestionJobView>;
   enqueueDocument(input: SubmitDocumentInput): Promise<IngestionJobView>;
@@ -171,7 +171,7 @@ interface Execution extends Submission {
 
 export function createIngestionService(
   dependencies: IngestionDependencies,
-): IngestionSeam {
+): IngestionService {
   const { db, actor } = dependencies;
   const env = dependencies.env ?? process.env;
   const parser = dependencies.parser ?? createDefaultParserWorkerClient(env);

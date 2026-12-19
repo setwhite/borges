@@ -7,7 +7,7 @@ import type {
   SourceFilter,
 } from "../../ingestion/index.js";
 import type { RetrievalMode } from "../../retrieval/index.js";
-import type { InterfaceDependencies } from "../dependencies.js";
+import type { McpServices } from "../dependencies.js";
 import { toInterfaceError } from "../errors.js";
 import { MAX_TOP_K, MIN_TOP_K, buildSearchRequest } from "../searchRequest.js";
 
@@ -39,7 +39,7 @@ interface AskToolInput {
   aclTags?: string[] | undefined;
 }
 
-export function createMcpServer(deps: InterfaceDependencies): McpServer {
+export function createMcpServer(deps: McpServices): McpServer {
   const server = new McpServer({ name: "borges", version: "0.1.0" });
 
   server.registerTool(

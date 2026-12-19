@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { access, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentSeam, AgentSearch } from "../agent/index.js";
-import type { IngestionSeam } from "../ingestion/index.js";
-import type { RetrievalSeam } from "../retrieval/index.js";
+import type { AgentSearch, AgentService } from "../agent/index.js";
+import type { IngestionService } from "../ingestion/index.js";
+import type { RetrievalService } from "../retrieval/index.js";
 import {
   attributeEvalQuestion,
   matchedTitles,
@@ -60,10 +60,15 @@ const manifestSchema = z.object({
 type EvalIngestManifest = z.infer<typeof manifestSchema>;
 type ManifestEntry = EvalIngestManifest["documents"][number];
 
+export type EvalIngestion = Pick<
+  IngestionService,
+  "checkIndexProfile" | "listDocuments" | "submitDocument" | "deleteDocument"
+>;
+
 export interface EvalRunnerDependencies {
-  ingestion: IngestionSeam;
-  retrieval: RetrievalSeam;
-  agent?: AgentSeam;
+  ingestion: EvalIngestion;
+  retrieval: RetrievalService;
+  agent?: AgentService;
   datasetDir: string;
   sourceIds: Record<EvalLang, string>;
   topK: number;
@@ -122,7 +127,7 @@ export async function runEval(
   const wallClock = dependencies.wallClock ?? (() => new Date());
   assertTopK(dependencies.topK);
   if (dependencies.mode === "full" && !dependencies.agent) {
-    throw new Error("full eval mode requires an agent seam");
+    throw new Error("full eval mode requires an agent service");
   }
 
   const datasetDir = path.resolve(dependencies.datasetDir);
@@ -226,7 +231,7 @@ export async function runEval(
 }
 
 interface IngestCorpusInput {
-  ingestion: IngestionSeam;
+  ingestion: EvalIngestion;
   dataset: EvalDataset;
   datasetDir: string;
   documents: EvalDocument[];
@@ -359,8 +364,8 @@ function sumIngest(summaries: readonly EvalIngestSummary[]): EvalIngestSummary {
 
 interface EvaluateQuestionInput {
   question: EvalQuestion;
-  retrieval: RetrievalSeam;
-  agent: AgentSeam | undefined;
+  retrieval: RetrievalService;
+  agent: AgentService | undefined;
   sourceId: string;
   topK: number;
   titlesByDocumentId: Map<string, string>;

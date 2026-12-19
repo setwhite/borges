@@ -16,7 +16,7 @@ import type {
 import { WORKER_IDLE_BACKOFF } from "../src/interfaces/cli/index.js";
 import {
   type CliErrorBody,
-  type InterfaceDependencies,
+  type CliServices,
   createCli,
 } from "../src/interfaces/index.js";
 import {
@@ -139,9 +139,8 @@ let workerQueue: IngestionJobView[] = [];
 let onRunNextJob: () => void = () => {};
 const injected: Partial<Record<InjectedOperation, unknown>> = {};
 
-const deps: InterfaceDependencies = {
+const deps: CliServices = {
   ingestion: {
-    checkIndexProfile: async () => "a".repeat(64),
     listSources: async () => [sourceFixture],
     submitDocument: async (input) => {
       calls.submissions.push(input);
@@ -383,7 +382,7 @@ describe("CLI sources create", () => {
     expect(result.stderr).toBe("");
   });
 
-  it("rejects a missing or blank --name with exit 2 before calling the seam", async () => {
+  it("rejects a missing or blank --name with exit 2 before calling the service", async () => {
     for (const argv of [
       ["sources", "create"],
       ["sources", "create", "--name", "   "],
@@ -706,7 +705,7 @@ describe("CLI jobs get", () => {
     expect(result.stderr).toBe("");
   });
 
-  it("rejects a missing --job-id with exit 2 before calling the seam", async () => {
+  it("rejects a missing --job-id with exit 2 before calling the service", async () => {
     const result = await runCli(["jobs", "get"]);
 
     expect(result.code).toBe(2);
@@ -820,7 +819,7 @@ describe("CLI worker", () => {
     expect(result.stderr).toBe(`job ${JOB_ID} failed: parse_failed\n`);
   });
 
-  it("maps a thrown seam failure to a CLI error with retry_argv", async () => {
+  it("maps a thrown service failure to a CLI error with retry_argv", async () => {
     injected.runNextJob = new RetrievalError(
       "rg_unavailable",
       "rg",
@@ -1189,7 +1188,7 @@ describe("CLI domain error exit codes", () => {
 });
 
 describe("CLI delete confirmation", () => {
-  it("refuses to delete without --yes and never calls the ingestion seam", async () => {
+  it("refuses to delete without --yes and never calls the ingestion service", async () => {
     const result = await runCli(["delete", DOCUMENT_ID]);
 
     expect(result.code).toBe(10);
@@ -1218,7 +1217,7 @@ describe("CLI delete confirmation", () => {
     expect(calls.deletes).toEqual([]);
   });
 
-  it("deletes through the ingestion seam when --yes is passed", async () => {
+  it("deletes through the ingestion service when --yes is passed", async () => {
     const result = await runCli(["delete", DOCUMENT_ID, "--yes"]);
 
     expect(result.code).toBe(0);
